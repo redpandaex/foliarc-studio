@@ -52,6 +52,7 @@ import { Dialog, DialogClose, DialogContent, DialogDescription, DialogTitle } fr
 import { DropdownMenu, DropdownMenuContent, DropdownMenuItem, DropdownMenuTrigger } from "@/components/ui/dropdown-menu";
 import { Popover, PopoverContent, PopoverTrigger } from "@/components/ui/popover";
 import { Sheet, SheetClose, SheetContent, SheetDescription, SheetTitle } from "@/components/ui/sheet";
+import { Tooltip, TooltipContent, TooltipProvider, TooltipTrigger } from "@/components/ui/tooltip";
 import { Input } from "@/components/ui/input";
 import { usePrompt } from "@/components/ui/prompt-dialog";
 import { Select, type SelectOption } from "@/components/ui/select";
@@ -1235,106 +1236,137 @@ function BookWorkbenchContent() {
           </div>
         </div>
 
-        <div className="flex items-center gap-1">
-          {activeChapter && (
-            <>
-              {!isMultiSectionEditing && (
-                <Select
-                  id="workbench-chapter-status"
-                  label="章节状态"
-                  hideLabel
-                  value={draftStatus}
-                  options={CHAPTER_STATUS_OPTIONS}
-                  onValueChange={(next) => {
-                    if (!next) return;
-                    setDraftStatus(next);
-                    setSaveState("dirty");
-                  }}
-                  className="w-22 [&_button]:h-7 [&_button]:border-transparent [&_button]:bg-muted [&_button]:px-2.5 [&_button]:hover:bg-muted/80"
-                />
-              )}
-              <span className="mx-1 hidden h-4 w-px bg-border sm:inline-block" />
-              {isMultiSectionEditing && activeTreeChapter && (
-                <Button
-                  size="sm"
-                  variant="ghost"
-                  onClick={() => void handleOpenFullPreview(activeTreeChapter)}
-                >
-                  整章预览
-                </Button>
-              )}
-              {effectiveSectionId && (
-                <Button
-                  size="sm"
-                  variant="ghost"
-                  onClick={() => setRippleOpen(true)}
-                >
-                  <RefreshCw className="size-3.5" />
-                  <span className="hidden lg:inline">同步前后文</span>
-                </Button>
-              )}
-              {!isMultiSectionEditing && (
-                <Button
-                  size="sm"
-                  variant="ghost"
-                  onClick={() => setVersionsOpen(true)}
-                >
-                  <History className="size-3.5" />
-                  <span className="hidden lg:inline">历史版本 ({versions.length})</span>
-                </Button>
-              )}
-            </>
-          )}
-          {book && (
-            <DropdownMenu modal={false}>
-              <DropdownMenuTrigger
-                render={<Button size="sm" variant="ghost" />}
-                disabled={exportingFormat !== null}
-                aria-label="导出"
-              >
-                <Download className="size-3.5" />
-                <span className="hidden md:inline">
-                  {exportingFormat ? `导出 ${exportingFormat.toUpperCase()}...` : "导出"}
-                </span>
-              </DropdownMenuTrigger>
-              <DropdownMenuContent align="end" className="w-48">
-                {(
-                  [
-                    ["epub", "EPUB 3.0 电子书 (.epub)"],
-                    ["md", "Markdown 文稿 (.md)"],
-                    ["txt", "纯文本全本 (.txt)"],
-                  ] as const
-                ).map(([fmt, label]) => (
-                  <DropdownMenuItem
-                    key={fmt}
-                    onClick={() => {
-                      setExportingFormat(fmt);
-                      setErrorMsg(null);
-                      void booksApi
-                        .exportBook(book.id, fmt, book.title)
-                        .then(() => {
-                          toast.success(`已导出 ${fmt.toUpperCase()} 成品`);
-                        })
-                        .catch((err) => {
-                          const msg = formatWebError(err, `导出 ${fmt.toUpperCase()} 失败`);
-                          setErrorMsg(msg);
-                          toast.error(msg);
-                        })
-                        .finally(() => setExportingFormat(null));
+        <TooltipProvider delay={300}>
+          <div className="flex items-center gap-1">
+            {activeChapter && (
+              <>
+                {!isMultiSectionEditing && (
+                  <Select
+                    id="workbench-chapter-status"
+                    label="章节状态"
+                    hideLabel
+                    value={draftStatus}
+                    options={CHAPTER_STATUS_OPTIONS}
+                    onValueChange={(next) => {
+                      if (!next) return;
+                      setDraftStatus(next);
+                      setSaveState("dirty");
                     }}
+                    className="w-22 [&_button]:h-7 [&_button]:border-transparent [&_button]:bg-muted [&_button]:px-2.5 [&_button]:hover:bg-muted/80"
+                  />
+                )}
+                <span className="mx-1 hidden h-4 w-px bg-border/80 sm:inline-block" />
+                {isMultiSectionEditing && activeTreeChapter && (
+                  <Button
+                    size="sm"
+                    variant="ghost"
+                    onClick={() => void handleOpenFullPreview(activeTreeChapter)}
                   >
-                    {label}
-                  </DropdownMenuItem>
-                ))}
-              </DropdownMenuContent>
-            </DropdownMenu>
-          )}
+                    整章预览
+                  </Button>
+                )}
+                {effectiveSectionId && (
+                  <Tooltip>
+                    <TooltipTrigger
+                      render={
+                        <Button
+                          size="sm"
+                          variant="ghost"
+                          aria-label="同步前后文"
+                          className="h-7 w-7 px-0"
+                          onClick={() => setRippleOpen(true)}
+                        />
+                      }
+                    >
+                      <RefreshCw className="size-3.5" />
+                    </TooltipTrigger>
+                    <TooltipContent>同步前后文</TooltipContent>
+                  </Tooltip>
+                )}
+                {!isMultiSectionEditing && (
+                  <Tooltip>
+                    <TooltipTrigger
+                      render={
+                        <Button
+                          size="sm"
+                          variant="ghost"
+                          aria-label={`历史版本 (${versions.length})`}
+                          className="relative h-7 px-2"
+                          onClick={() => setVersionsOpen(true)}
+                        />
+                      }
+                    >
+                      <History className="size-3.5" />
+                      {versions.length > 0 && (
+                        <span className="font-mono text-[10px] text-muted-foreground tabular-nums">
+                          {versions.length}
+                        </span>
+                      )}
+                    </TooltipTrigger>
+                    <TooltipContent>历史版本 ({versions.length})</TooltipContent>
+                  </Tooltip>
+                )}
+              </>
+            )}
+            {book && (
+              <DropdownMenu modal={false}>
+                <DropdownMenuTrigger
+                  render={
+                    <Button
+                      size="sm"
+                      variant="ghost"
+                      title="导出文稿"
+                      className={exportingFormat ? "h-7 px-2" : "h-7 w-7 px-0"}
+                    />
+                  }
+                  disabled={exportingFormat !== null}
+                  aria-label="导出文稿"
+                >
+                  <Download className="size-3.5" />
+                  {exportingFormat && (
+                    <span className="text-[11px]">{exportingFormat.toUpperCase()}…</span>
+                  )}
+                </DropdownMenuTrigger>
+                <DropdownMenuContent align="end" className="w-48">
+                  {(
+                    [
+                      ["epub", "EPUB 3.0 电子书 (.epub)"],
+                      ["md", "Markdown 文稿 (.md)"],
+                      ["txt", "纯文本全本 (.txt)"],
+                    ] as const
+                  ).map(([fmt, label]) => (
+                    <DropdownMenuItem
+                      key={fmt}
+                      onClick={() => {
+                        setExportingFormat(fmt);
+                        setErrorMsg(null);
+                        void booksApi
+                          .exportBook(book.id, fmt, book.title)
+                          .then(() => {
+                            toast.success(`已导出 ${fmt.toUpperCase()} 成品`);
+                          })
+                          .catch((err) => {
+                            const msg = formatWebError(err, `导出 ${fmt.toUpperCase()} 失败`);
+                            setErrorMsg(msg);
+                            toast.error(msg);
+                          })
+                          .finally(() => setExportingFormat(null));
+                      }}
+                    >
+                      {label}
+                    </DropdownMenuItem>
+                  ))}
+                </DropdownMenuContent>
+              </DropdownMenu>
+            )}
 
-          <Popover>
-            <PopoverTrigger render={<Button size="sm" variant="ghost" />} title="切换版心密度与正文排版">
-              <Maximize2 className="size-3.5 text-primary" />
-              <span className="hidden sm:inline">{densityMeta.short}</span>
-            </PopoverTrigger>
+            <span className="mx-0.5 hidden h-4 w-px bg-border/80 sm:inline-block" />
+
+            <Popover>
+              <PopoverTrigger render={<Button size="sm" variant="ghost" />} title="切换版心密度与正文排版">
+                <Maximize2 className="size-3.5 text-primary" />
+                <span className="hidden sm:inline">{densityMeta.short}</span>
+              </PopoverTrigger>
             <PopoverContent
               align="end"
               aria-label="切换版心密度与正文排版"
@@ -1480,36 +1512,42 @@ function BookWorkbenchContent() {
             </PopoverContent>
           </Popover>
 
-          <ThemeToggle />
-          {activeChapter && (
-            <Button
-              size="sm"
-              variant="default"
-              title="保存 (Ctrl+S)"
-              disabled={saveState === "saving" || saveState === "conflict"}
-              onClick={() => void saveCurrentUnit()}
-              className="ml-0.5 px-3"
-            >
-              保存
-            </Button>
-          )}
-          <span className="mx-1 h-4 w-px bg-border" />
-          <Button
-            size="sm"
-            variant="ghost"
-            title={rightPanelOpen ? "收起右侧助手" : "展开右侧助手"}
-            onClick={() => setRightPanelOpen((v) => !v)}
-          >
-            {rightPanelOpen ? (
-              <PanelRightClose className="size-4" />
-            ) : (
-              <PanelRightOpen className="size-4" />
+            <ThemeToggle />
+            {activeChapter && (
+              <Button
+                size="sm"
+                variant="default"
+                title="保存 (Ctrl+S)"
+                disabled={saveState === "saving" || saveState === "conflict"}
+                onClick={() => void saveCurrentUnit()}
+                className="ml-0.5 px-3"
+              >
+                保存
+              </Button>
             )}
-            <span className="hidden sm:inline">
-              {rightPanelOpen ? "收起助手" : "展开助手"}
-            </span>
-          </Button>
-        </div>
+            <span className="mx-0.5 h-4 w-px bg-border/80" />
+            <Tooltip>
+              <TooltipTrigger
+                render={
+                  <Button
+                    size="sm"
+                    variant="ghost"
+                    aria-label={rightPanelOpen ? "收起助手" : "展开助手"}
+                    className="h-7 w-7 px-0"
+                    onClick={() => setRightPanelOpen((v) => !v)}
+                  />
+                }
+              >
+                {rightPanelOpen ? (
+                  <PanelRightClose className="size-4" />
+                ) : (
+                  <PanelRightOpen className="size-4" />
+                )}
+              </TooltipTrigger>
+              <TooltipContent>{rightPanelOpen ? "收起助手" : "展开助手"}</TooltipContent>
+            </Tooltip>
+          </div>
+        </TooltipProvider>
       </header>
 
       {/* Main Three-Pane Body */}
@@ -1633,12 +1671,12 @@ function BookWorkbenchContent() {
                     manuscriptRef.current?.focus();
                   }
                 }}
-                className={`flex-1 cursor-text overflow-y-auto ${
+                className={`flex-1 cursor-text overflow-y-auto bg-surface-subtle/75 ${
                   isCompact
-                    ? "px-5 py-3.5 sm:px-7"
+                    ? "px-4 py-3 sm:px-6"
                     : density === "balanced"
-                      ? "px-5 py-5 sm:px-8"
-                      : "px-5 py-6 sm:px-10"
+                      ? "px-4 py-5 sm:px-8"
+                      : "px-4 py-6 sm:px-10"
                 }`}
               >
                 <div
@@ -1649,10 +1687,10 @@ function BookWorkbenchContent() {
                   }}
                   className={
                     isCompact
-                      ? "w-full pb-16"
+                      ? "min-h-full w-full rounded-xl border border-border/70 bg-card px-5 py-4 pb-16 shadow-2xs"
                       : density === "balanced"
-                        ? "mx-auto min-h-full w-full max-w-[940px] rounded-xl border border-border/80 bg-background px-7 py-6 pb-20 shadow-2xs sm:px-10"
-                        : "mx-auto min-h-full w-full max-w-[740px] rounded-2xl border border-border/80 bg-background px-8 py-8 pb-28 shadow-2xs sm:px-12"
+                        ? "mx-auto min-h-full w-full max-w-[940px] rounded-xl border border-border/75 bg-card px-7 py-6 pb-20 shadow-[0_1px_2px_oklch(0.2_0.02_200/0.04),0_6px_20px_oklch(0.2_0.02_200/0.04)] sm:px-10"
+                        : "mx-auto min-h-full w-full max-w-[740px] rounded-2xl border border-border/75 bg-card px-8 py-8 pb-28 shadow-[0_1px_2px_oklch(0.2_0.02_200/0.04),0_8px_24px_oklch(0.2_0.02_200/0.04)] sm:px-12"
                   }
                 >
                   {isCompact ? (

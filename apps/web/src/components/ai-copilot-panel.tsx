@@ -1801,14 +1801,14 @@ export function AiCopilotPanel({
           </>
         )}
 
-        {/* Minimal Connected Stepper + Fixed-Height Status Note (prevents layout jitter) */}
+        {/* Compact Unified Stepper + Inline Status Row (reclaims ~100px for prose preview) */}
         {(showProgressStrip || statusDetail) && (
-          <div className="space-y-2 rounded-xl border border-border bg-card p-2.5">
+          <div className="space-y-1.5 pt-0.5">
             {showProgressStrip && (
               <div className="relative grid grid-cols-4 items-start text-center">
                 <span
                   aria-hidden
-                  className="pointer-events-none absolute top-[5px] right-[12.5%] left-[12.5%] h-[1.5px] bg-border"
+                  className="pointer-events-none absolute top-[4px] right-[12.5%] left-[12.5%] h-px bg-border"
                 />
                 {WRITER_STAGES.map((stage) => {
                   const isCurrent =
@@ -1818,10 +1818,10 @@ export function AiCopilotPanel({
                   return (
                     <div
                       key={stage.id}
-                      className="relative z-10 flex flex-col items-center gap-1"
+                      className="relative z-10 flex flex-col items-center gap-0.5"
                     >
                       <span
-                        className={`size-[11px] rounded-full border-2 transition-all ${
+                        className={`size-[9px] rounded-full border-2 transition-all ${
                           isCurrent
                             ? "border-primary bg-primary shadow-[0_0_0_3px_var(--primary-soft)]"
                             : isDone
@@ -1830,7 +1830,7 @@ export function AiCopilotPanel({
                         }`}
                       />
                       <span
-                        className={`text-[10.5px] transition-colors ${
+                        className={`text-[10px] leading-tight transition-colors ${
                           isCurrent || isDone
                             ? "font-semibold text-primary-soft-foreground"
                             : "text-muted-foreground"
@@ -1847,10 +1847,10 @@ export function AiCopilotPanel({
             {statusDetail && (
               <div
                 title={statusDetail}
-                className={`flex h-8 items-center rounded-lg px-2.5 text-[11px] ${
+                className={`flex items-center text-[11px] ${
                   statusIsError
-                    ? "border border-status-danger-border bg-status-danger-bg text-status-danger"
-                    : "bg-surface-subtle text-muted-foreground"
+                    ? "h-7 rounded-lg border border-status-danger-border bg-status-danger-bg px-2.5 text-status-danger"
+                    : "h-5 px-0.5 text-muted-foreground"
                 }`}
               >
                 {isRunning && !statusIsError && connState !== "reconnecting" ? (
@@ -1975,14 +1975,14 @@ export function AiCopilotPanel({
             }`}
           >
             {hitRelationIds.length > 0 && onHighlightRelationsInGraph && (
-              <div className="flex items-center justify-between gap-2 rounded-xl border border-status-ai-border bg-status-ai-bg px-3 py-2 text-[11px] text-status-ai">
+              <div className="flex items-center justify-between gap-2 rounded-lg border border-status-ai-border/80 bg-status-ai-bg/75 px-2.5 py-1 text-[11px] text-status-ai">
                 <span className="truncate font-medium">
-                  已参考 {hitRelationIds.length} 条人物关系长记忆
+                  已参考 {hitRelationIds.length} 条人物关系记忆
                 </span>
                 <button
                   type="button"
                   onClick={() => onHighlightRelationsInGraph(hitRelationIds)}
-                  className="shrink-0 rounded-md border border-status-ai-border bg-card px-2 py-0.5 text-[10.5px] font-semibold text-status-ai transition-colors hover:bg-primary hover:text-primary-foreground"
+                  className="shrink-0 text-[10.5px] font-semibold text-status-ai transition-colors hover:underline"
                 >
                   在图谱高亮 →
                 </button>
@@ -2096,11 +2096,43 @@ export function AiCopilotPanel({
               <div className="rounded-xl border border-status-warning-border bg-status-warning-bg p-3.5 text-xs text-status-warning">
                 本次未返回正文内容，请切换模型或重试。
               </div>
+            ) : isRunning || connState === "reconnecting" ? (
+              !thoughtText &&
+              !liveOutlineText &&
+              !isCriticLive && (
+                <div
+                  aria-label="正在生成内容"
+                  className="space-y-2.5 rounded-xl border border-border/70 bg-card p-3.5 shadow-2xs"
+                >
+                  <div className="h-3 w-11/12 rounded bg-muted/75 motion-safe:animate-pulse" />
+                  <div className="h-3 w-full rounded bg-muted/65 motion-safe:animate-pulse" />
+                  <div className="h-3 w-4/6 rounded bg-muted/55 motion-safe:animate-pulse" />
+                </div>
+              )
             ) : (
               !thoughtText &&
-              !liveOutlineText && (
-                <div className="flex flex-1 items-center justify-center p-6 text-center text-xs text-muted-foreground">
-                  准备就绪
+              !liveOutlineText &&
+              !isCriticLive && (
+                <div className="flex flex-1 flex-col items-center justify-center gap-2 p-4">
+                  <div className="flex flex-wrap justify-center gap-1.5">
+                    {[
+                      "紧接上章自然推进剧情",
+                      "强化人物对话与情绪张力",
+                      "埋设或呼应本卷关键伏笔",
+                    ].map((preset) => (
+                      <button
+                        key={preset}
+                        type="button"
+                        onClick={() => {
+                          setInstruction(preset);
+                          setControlsExpanded(true);
+                        }}
+                        className="rounded-full border border-border/80 bg-card px-2.5 py-1 text-[11px] text-muted-foreground transition-colors hover:border-primary/40 hover:bg-primary-soft/60 hover:text-primary-soft-foreground"
+                      >
+                        {preset}
+                      </button>
+                    ))}
+                  </div>
                 </div>
               )
             )}
