@@ -68,6 +68,7 @@ interface AiCopilotPanelProps {
 
 interface CriticInfo {
   passed: boolean;
+  inconclusive?: boolean;
   score: number;
   issues: string[];
   revisionCount: number;
@@ -91,6 +92,7 @@ interface PersistedRunSnapshot {
   text: string;
   thought: string;
   liveOutline?: string;
+  liveCriticThought?: string;
   state: StreamConnectionState;
   activeAgent?: string | null;
   completedStages?: string[];
@@ -293,6 +295,7 @@ export function AiCopilotPanel({
   const [generatedText, setGeneratedText] = useState("");
   const [thoughtText, setThoughtText] = useState("");
   const [liveOutlineText, setLiveOutlineText] = useState("");
+  const [liveCriticThought, setLiveCriticThought] = useState("");
   const [showThought, setShowThought] = useState(false);
   const [busyControl, setBusyControl] = useState(false);
 
@@ -369,6 +372,7 @@ export function AiCopilotPanel({
   const userToggledThoughtRef = useRef(false);
   const onRunStateChangeRef = useRef(onRunStateChange);
   const outputScrollRef = useRef<HTMLDivElement | null>(null);
+  const criticScrollRef = useRef<HTMLDivElement | null>(null);
   const isAtBottomRef = useRef(true);
 
   useEffect(() => {
@@ -462,6 +466,7 @@ export function AiCopilotPanel({
         text: string;
         thought: string;
         liveOutline?: string;
+        liveCriticThought?: string;
         seq: number;
         activeAgent?: string | null;
         completedStages?: string[];
@@ -478,8 +483,9 @@ export function AiCopilotPanel({
       let accText = seed.text;
       let accThought = seed.thought;
       let accLiveOutline = seed.liveOutline ?? "";
-      let lastThoughtAgent: string | null = null;
-      let lastHintAgent: string | null = seed.activeAgent ?? null;
+      let accCriticThought = seed.liveCriticThought ?? "";
+      setLiveCriticThought(accCriticThought);
+      let lastThoughtAgent: string | null = accCriticThought ? "critic" : null;
       let accLastEventId = cursor;
       let accSeq = seed.seq;
       let accAgent = seed.activeAgent ?? null;
@@ -500,6 +506,7 @@ export function AiCopilotPanel({
         text: accText,
         thought: accThought,
         liveOutline: accLiveOutline,
+        liveCriticThought: accCriticThought,
         state: nextState,
         activeAgent: accAgent,
         completedStages: accCompletedStages,
@@ -512,6 +519,19 @@ export function AiCopilotPanel({
         if (!stageId || accCompletedStages.includes(stageId)) return;
         accCompletedStages = [...accCompletedStages, stageId];
         setCompletedStages(accCompletedStages);
+      };
+
+      const activateAgent = (agent: string) => {
+        if (agent === accAgent) return;
+        if (agent === "critic") {
+          accCriticThought = "";
+          setLiveCriticThought("");
+          accCritic = null;
+          setCriticInfo(null);
+        }
+        accAgent = agent;
+        setActiveAgent(agent);
+        if (AGENT_HINT[agent]) setStatusDetail(AGENT_HINT[agent]);
       };
 
       sseHandleRef.current = connectResumableSse({
@@ -546,18 +566,24 @@ export function AiCopilotPanel({
             accSeq = envelope.seq;
             lastSeqRef.current = envelope.seq;
           }
-          if (envelope.agent && envelope.agent !== lastHintAgent) {
+          if (envelope.type === "run_started") {
+            // A resumed Critic starts checking the same draft again. A socket reconnect
+            // only replays later events and keeps the current summary.
+            if (envelope.payload.resumed && accAgent === "critic") {
+              accCriticThought = "";
+              setLiveCriticThought("");
+              lastThoughtAgent = null;
+            }
+            scheduleSnapshotPersist(buildSnap("streaming"));
+            return;
+          }
+          if (envelope.agent && envelope.type !== "agent_handoff" && envelope.agent !== accAgent) {
             const prevIdx = accAgent ? STAGE_ORDER.indexOf(accAgent) : -1;
             const nextIdx = STAGE_ORDER.indexOf(envelope.agent);
             if (prevIdx >= 0 && nextIdx > prevIdx && accAgent) {
               markStageCompleted(accAgent);
             }
-            accAgent = envelope.agent;
-            lastHintAgent = envelope.agent;
-            setActiveAgent(envelope.agent);
-            if (AGENT_HINT[envelope.agent]) {
-              setStatusDetail(AGENT_HINT[envelope.agent]);
-            }
+            activateAgent(envelope.agent);
           }
 
           if (envelope.type === "agent_handoff") {
@@ -566,18 +592,15 @@ export function AiCopilotPanel({
             if (fromA && fromA !== "human") {
               markStageCompleted(fromA);
             }
-            if (toA) {
-              accAgent = toA;
-              lastHintAgent = toA;
-              setActiveAgent(toA);
-              if (AGENT_HINT[toA]) {
-                setStatusDetail(AGENT_HINT[toA]);
-              }
-            }
+            if (toA) activateAgent(toA);
             scheduleSnapshotPersist(buildSnap("streaming"));
           } else if (envelope.type === "thought_delta") {
             const delta = String(envelope.payload.content ?? "");
             const thoughtAgent = envelope.agent ?? null;
+            if (thoughtAgent === "critic") {
+              accCriticThought += delta;
+              setLiveCriticThought(accCriticThought);
+            }
             if (seed.mode === "MULTI_AGENT" && thoughtAgent === "director") {
               accLiveOutline += delta;
               setLiveOutlineText(accLiveOutline);
@@ -598,6 +621,9 @@ export function AiCopilotPanel({
             }
             scheduleSnapshotPersist(buildSnap("streaming"));
           } else if (envelope.type === "draft_reset") {
+            accCriticThought = "";
+            setLiveCriticThought("");
+            lastThoughtAgent = null;
             accText = "";
             setGeneratedText("");
             setStatusDetail("连贯性校对发现可优化之处，正在自动调整重写...");
@@ -626,6 +652,7 @@ export function AiCopilotPanel({
             }
             accCritic = {
               passed: Boolean(envelope.payload.passed),
+              inconclusive: envelope.payload.inconclusive === true,
               score: Number(envelope.payload.score ?? 0),
               issues: Array.isArray(envelope.payload.issues)
                 ? envelope.payload.issues.map(String)
@@ -717,6 +744,7 @@ export function AiCopilotPanel({
       lastSeqRef.current = 0;
       setGeneratedText("");
       setThoughtText("");
+      setLiveCriticThought("");
       setLiveOutlineText("");
       setShowThought(false);
       setControlsExpanded(false);
@@ -802,6 +830,7 @@ export function AiCopilotPanel({
           text: seedText,
           thought: seedThought,
           liveOutline: seedLiveOutline,
+          liveCriticThought: canIncrementalResume ? sameSaved?.liveCriticThought : "",
           seq: seedSeq,
           activeAgent: seedAgent,
           completedStages: seedStages,
@@ -832,6 +861,7 @@ export function AiCopilotPanel({
         lastSeqRef.current = Math.max(pausedRun.lastSeq, sameSaved?.lastSeq ?? 0);
         setGeneratedText(nextText);
         setThoughtText(nextThought);
+        setLiveCriticThought(sameSaved?.liveCriticThought ?? "");
         setLiveOutlineText("");
         setControlsExpanded(false);
         setActiveAgent(pausedRun.currentNode?.toLowerCase() ?? sameSaved?.activeAgent ?? "director");
@@ -857,6 +887,7 @@ export function AiCopilotPanel({
           lastSeq: Math.max(pausedRun.lastSeq, sameSaved?.lastSeq ?? 0),
           text: nextText,
           thought: nextThought,
+          liveCriticThought: sameSaved?.liveCriticThought,
           liveOutline: "",
           state: "paused",
           activeAgent: pausedRun.currentNode?.toLowerCase() ?? sameSaved?.activeAgent ?? "director",
@@ -904,6 +935,7 @@ export function AiCopilotPanel({
             instruction: saved.instruction,
             text: saved.text,
             thought: saved.thought,
+            liveCriticThought: saved.liveCriticThought,
             liveOutline: saved.liveOutline ?? "",
             seq: saved.lastSeq,
             activeAgent: saved.activeAgent,
@@ -1030,6 +1062,7 @@ export function AiCopilotPanel({
     setControlsExpanded(false);
     setGeneratedText("");
     setThoughtText("");
+    setLiveCriticThought("");
     setLiveOutlineText("");
     setShowThought(false);
     userToggledThoughtRef.current = false;
@@ -1161,6 +1194,7 @@ export function AiCopilotPanel({
         text: generatedText,
         thought: thoughtText,
         liveOutline: liveOutlineText,
+        liveCriticThought,
         state: "connecting",
         activeAgent,
         completedStages,
@@ -1175,6 +1209,7 @@ export function AiCopilotPanel({
         text: generatedText,
         thought: thoughtText,
         liveOutline: liveOutlineText,
+        liveCriticThought,
         seq: curSeq,
         activeAgent,
         completedStages,
@@ -1278,6 +1313,7 @@ export function AiCopilotPanel({
     lastSeqRef.current = 0;
     setGeneratedText("");
     setThoughtText("");
+    setLiveCriticThought("");
     setLiveOutlineText("");
     setShowThought(false);
     setControlsExpanded(false);
@@ -1322,9 +1358,15 @@ export function AiCopilotPanel({
     liveOutlineText,
     isRunning && activeAgent === "director" && !generatedText,
   );
+  const isCriticLive = connState === "streaming" && activeAgent === "critic" && !criticInfo;
+  const displayedCriticThought = useSmoothTypewriter(liveCriticThought, isCriticLive);
+  useEffect(() => {
+    const el = criticScrollRef.current;
+    if (el) el.scrollTop = el.scrollHeight;
+  }, [isCriticLive, displayedCriticThought]);
   const displayedText = useSmoothTypewriter(
     generatedText,
-    isRunning && Boolean(generatedText),
+    isRunning && activeAgent !== "critic" && Boolean(generatedText),
   );
   const displayedThought = useSmoothTypewriter(
     thoughtText,
@@ -1878,6 +1920,53 @@ export function AiCopilotPanel({
         </div>
       ) : (
         <div className="relative flex min-h-0 flex-1 flex-col">
+          {isCriticLive && (
+            <section
+              aria-label="连贯校对摘要"
+              className={`flex h-28 max-h-[40%] shrink-0 flex-col rounded-xl border border-border bg-card px-3 py-2.5 ${compact ? "mx-2.5 mt-2.5" : "mx-3.5 mt-3.5"}`}
+            >
+              <h3 className="mb-1 text-[11.5px] font-semibold text-foreground">连贯校对摘要</h3>
+              <div
+                ref={criticScrollRef}
+                className="min-h-0 overflow-y-auto whitespace-pre-wrap text-xs leading-5 text-muted-foreground [scrollbar-gutter:stable]"
+              >
+                {displayedCriticThought ? (
+                  <>
+                    {displayedCriticThought}
+                    <span aria-hidden className="ml-0.5 inline-block h-3 w-1 rounded-xs bg-primary align-middle motion-safe:animate-pulse" />
+                  </>
+                ) : (
+                  <ShinyText>正在对照前文与人物设定逐项核查…</ShinyText>
+                )}
+              </div>
+            </section>
+          )}
+          {criticInfo && (
+            <div
+              className={`max-h-[40%] shrink-0 overflow-y-auto rounded-xl border px-3 py-2.5 text-[11px] [scrollbar-gutter:stable] ${compact ? "mx-2.5 mt-2.5" : "mx-3.5 mt-3.5"} ${
+                criticInfo.passed && !criticInfo.inconclusive
+                  ? "border-status-success-border bg-status-success-bg text-status-success"
+                  : "border-status-warning-border bg-status-warning-bg text-status-warning"
+              }`}
+            >
+              <div className="font-medium">
+                {criticInfo.inconclusive
+                  ? "校对未能得出完整结论，已保留当前稿件"
+                  : criticInfo.passed
+                    ? "剧情连贯性与设定核查通过"
+                    : criticInfo.revisionCount >= criticInfo.maxRevisions
+                      ? "已达修改次数上限，当前稿件仍有待核对之处"
+                      : "发现衔接或设定问题，正在修改正文"}
+              </div>
+              {criticInfo.issues.length > 0 && (
+                <ul className="mt-1 list-disc space-y-0.5 pl-4 text-[10px] text-foreground/85">
+                  {criticInfo.issues.map((iss, idx) => (
+                    <li key={idx}>{iss}</li>
+                  ))}
+                </ul>
+              )}
+            </div>
+          )}
           <div
             ref={outputScrollRef}
             onScroll={handleOutputScroll}
@@ -1885,29 +1974,6 @@ export function AiCopilotPanel({
               compact ? "space-y-2 p-2.5" : "space-y-3 p-3.5"
             }`}
           >
-            {criticInfo && (
-              <div
-                className={`rounded-xl border px-3 py-2.5 text-[11px] ${
-                  criticInfo.passed
-                    ? "border-status-success-border bg-status-success-bg text-status-success"
-                    : "border-status-warning-border bg-status-warning-bg text-status-warning"
-                }`}
-              >
-                <div className="font-medium">
-                  {criticInfo.passed
-                    ? "剧情连贯性与设定核查通过"
-                    : "检测到衔接或设定问题，已自动调整重写"}
-                </div>
-                {criticInfo.issues.length > 0 && (
-                  <ul className="mt-1 list-disc space-y-0.5 pl-4 text-[10px] text-foreground/85">
-                    {criticInfo.issues.map((iss, idx) => (
-                      <li key={idx}>{iss}</li>
-                    ))}
-                  </ul>
-                )}
-              </div>
-            )}
-
             {hitRelationIds.length > 0 && onHighlightRelationsInGraph && (
               <div className="flex items-center justify-between gap-2 rounded-xl border border-status-ai-border bg-status-ai-bg px-3 py-2 text-[11px] text-status-ai">
                 <span className="truncate font-medium">
@@ -2020,7 +2086,7 @@ export function AiCopilotPanel({
                 <div className="rounded-xl border border-border bg-card p-3.5 leading-relaxed shadow-2xs">
                   <div className="whitespace-pre-wrap font-editor text-[13.5px] leading-7 text-foreground">
                     {displayedText}
-                    {isRunning && (
+                    {isRunning && activeAgent !== "critic" && (
                       <span className="ml-0.5 inline-block h-3.5 w-1.5 animate-pulse rounded-xs bg-primary align-middle" />
                     )}
                   </div>

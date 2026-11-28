@@ -207,6 +207,66 @@ async def test_multi_agent_hitl_checkpoint_and_critic_reflection_loop() -> None:
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize(("requested", "limit"), [(0, 0), (1, 1), (2, 2), (99, 2)])
+async def test_repeated_critic_rejections_stop_at_revision_limit(requested: int, limit: int) -> None:
+    settings = Settings(llm_api_key="", embedding_api_key="")
+    script: list[str | list[LlmStreamChunk] | Exception] = []
+    for i in range(limit + 1):
+        script.extend([
+            f"第 {i + 1} 稿：林青持剑进城。",
+            [
+                LlmStreamChunk(reasoning_delta="正在核对佩剑。", content_delta='{"passed":'),
+                LlmStreamChunk(reasoning_delta="与前文有出入。", content_delta='false,"score":60}'),
+            ],
+        ])
+    fake = _FakeStreamClient(script)
+    checkpoints = InMemoryCheckpointStore()
+    orchestrator = EditorialTeamOrchestrator(
+        settings=settings,
+        llm_client=FallbackStreamClient(fake),  # type: ignore[arg-type]
+        router=IntentAndModelRouter(settings=settings),
+        checkpoint_store=checkpoints,
+        skill_registry=SkillRegistry(),
+        max_revisions=requested,
+    )
+    events: list[tuple[str, str, dict[str, Any]]] = []
+
+    async def emit(event: str, payload: dict[str, Any], agent: str) -> str:
+        events.append((event, agent, payload))
+        return str(len(events))
+
+    async def check_ctrl() -> None:
+        return None
+
+    result = await orchestrator.run(
+        initial_state=EditorialBlackboard(run_id="always-reject", current_node="WRITER"),
+        emit=emit,
+        control_event=asyncio.Event(),
+        check_control=check_ctrl,
+    )
+    assert result.status == "COMPLETED"
+    assert result.current_node == "DONE"
+    assert result.revision_count == limit
+    assert result.accumulated_text == f"第 {limit + 1} 稿：林青持剑进城。"
+    critic_checkpoints = [
+        (board.current_node, board.revision_count)
+        for _, node, _, board in checkpoints.records["always-reject"]
+        if node == "CRITIC"
+    ]
+    assert critic_checkpoints == [("WRITER", i) for i in range(1, limit + 1)] + [("DONE", limit)]
+    assert len(fake.calls) == 2 * (limit + 1)
+    assert [p["revision"] for t, _, p in events if t == "draft_reset"] == list(range(1, limit + 1))
+    verdicts = [
+        (p["revision_count"], p["max_revisions"], p["passed"])
+        for t, _, p in events if t == "critic_review"
+    ]
+    assert verdicts == [(i, limit, False) for i in range(limit + 1)]
+    assert [(t, p.get("content")) for t, agent, p in events if agent == "critic" and t != "agent_handoff"] == [
+        ("thought_delta", "正在核对佩剑。"), ("thought_delta", "与前文有出入。"), ("critic_review", None),
+    ] * (limit + 1)
+
+
+@pytest.mark.asyncio
 async def test_previous_chapters_context_flows_to_director_writer_and_critic() -> None:
     settings = Settings(llm_api_key="", embedding_api_key="")
     checkpoints = InMemoryCheckpointStore()
@@ -214,7 +274,11 @@ async def test_previous_chapters_context_flows_to_director_writer_and_critic() -
         [
             "1. 紧承第一章结尾：林青手持残缺青铜令退入古寺\n2. 黑衣人追至门外对峙",
             "雨声未歇，林青握紧刚从寒潭边拾起的残缺青铜令，闪身没入古寺破败的山门。",
-            '{"passed": true, "score": 90, "issues": [], "revision_guidance": ""}',
+            [
+                LlmStreamChunk(reasoning_delta="青铜令的来历和前文一致。{"),
+                LlmStreamChunk(reasoning_delta='"passed": true, "score": 90}'),
+                LlmStreamChunk(reasoning_delta="章节衔接自然。"),
+            ],
         ]
     )
     orchestrator = EditorialTeamOrchestrator(
@@ -227,7 +291,11 @@ async def test_previous_chapters_context_flows_to_director_writer_and_critic() -
         enable_mcp=False,
     )
 
-    async def emit(_ev_type: str, _payload: dict[str, Any], _agent: str = "writer") -> str:
+    critic_events: list[tuple[str, dict[str, Any]]] = []
+
+    async def emit(ev_type: str, payload: dict[str, Any], agent: str = "writer") -> str:
+        if agent == "critic":
+            critic_events.append((ev_type, payload))
         return "ev-1"
 
     async def check_ctrl() -> None:
@@ -253,6 +321,10 @@ async def test_previous_chapters_context_flows_to_director_writer_and_critic() -
     )
     assert res.status == "COMPLETED"
     assert len(fake.calls) == 3  # DIRECTOR, WRITER, CRITIC
+    assert [p["content"] for t, p in critic_events if t == "thought_delta"] == [
+        "青铜令的来历和前文一致。", "章节衔接自然。",
+    ]
+    assert any(t == "critic_review" and p["score"] == 90 for t, p in critic_events)
     for call in fake.calls:
         combined = "\n".join(str(m.get("content") or "") for m in call["messages"])
         assert "残缺青铜令" in combined
@@ -341,15 +413,18 @@ async def test_critic_truncated_reasoning_falls_back_and_never_false_passes() ->
             # CRITIC on critic-reasoner truncates inside reasoning_content with empty content
             [
                 LlmStreamChunk(
-                    reasoning_delta="在【待审稿正文】之后检查...",
-                    content_delta="",
+                    reasoning_delta="正在核对青铜令的去向。",
+                    content_delta='{"passed":',
                     finish_reason="length",
                     input_tokens=150,
                     output_tokens=1200,
                 )
             ],
             # CRITIC auto-fallback to writer-main outputs valid JSON
-            '{"passed": true, "score": 88, "issues": [], "revision_guidance": ""}',
+            [
+                LlmStreamChunk(reasoning_delta="前后描写一致。", content_delta='{"passed": true,'),
+                LlmStreamChunk(content_delta='"score": 88, "issues": [], "revision_guidance": ""}'),
+            ],
         ]
     )
     orchestrator = EditorialTeamOrchestrator(
@@ -392,6 +467,9 @@ async def test_critic_truncated_reasoning_falls_back_and_never_false_passes() ->
         "writer-main",
     ]
     assert any(t == "critic_review" and p["score"] == 88 and p["passed"] is True for t, _, p in events)
+    assert [p["content"] for t, agent, p in events if t == "thought_delta" and agent == "critic"] == [
+        "正在核对青铜令的去向。", "\n上一次校对未能完成，正在重新核查。\n", "前后描写一致。",
+    ]
 
 
 @pytest.mark.asyncio
@@ -496,6 +574,8 @@ async def test_critic_json_mode_robust_extraction_and_inconclusive_preserves_val
     assert res.revision_count == 0
     assert "旧车票" in res.accumulated_text
     assert not any(t == "draft_reset" for t, _, _ in events)
+    assert len(fake.calls) == 4
+    assert any(t == "critic_review" and p.get("inconclusive") for t, _, p in events)
     # Fallback critic call explicitly requested JSON mode with >= 2048 tokens
     assert fake.calls[3]["model_alias"] == "writer-main"
     assert fake.calls[3]["response_format"] == {"type": "json_object"}

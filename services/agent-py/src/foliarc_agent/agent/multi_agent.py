@@ -25,6 +25,7 @@ logger = logging.getLogger(__name__)
 
 EmitWithAgentFn = Callable[[str, dict[str, Any], str], Awaitable[str]]
 CheckControlFn = Callable[[], Awaitable[ControlSignal | None]]
+MAX_CRITIC_REVISIONS = 2
 
 
 class EditorialBlackboard(BaseModel):
@@ -91,8 +92,8 @@ class EditorialBlackboard(BaseModel):
     critic_passed: bool = False
     critic_issues: list[str] = Field(default_factory=list)
     critic_guidance: str = ""
-    revision_count: int = 0
-    max_revisions: int = 2
+    revision_count: int = Field(default=0, ge=0)
+    max_revisions: int = MAX_CRITIC_REVISIONS
 
 
 class CheckpointStore(Protocol):
@@ -222,7 +223,7 @@ class EditorialTeamOrchestrator:
         skill_registry: SkillRegistry,
         rag_retriever: HybridRagRetriever | None = None,
         enable_mcp: bool = True,
-        max_revisions: int = 2,
+        max_revisions: int = MAX_CRITIC_REVISIONS,
     ) -> None:
         self._settings = settings
         self._llm = llm_client
@@ -231,7 +232,7 @@ class EditorialTeamOrchestrator:
         self._skills = skill_registry
         self._rag = rag_retriever
         self._enable_mcp = enable_mcp
-        self._max_revisions = max_revisions
+        self._max_revisions = max(0, min(max_revisions, MAX_CRITIC_REVISIONS))
 
     async def run(
         self,
@@ -292,9 +293,10 @@ class EditorialTeamOrchestrator:
                     )
 
         async def _on_fallback(src: str, dst: str, reason: str) -> None:
+            logger.info("Switching model from %s to %s: %s", src, dst, reason[:120])
             await emit(
                 "thought_delta",
-                {"content": f"\n[模型容灾降级] {src} 不可用，自动切换至 {dst}（原因：{reason[:120]}）\n"},
+                {"content": "\n当前模型暂时无法响应，正在切换模型继续处理。\n"},
                 state.current_node.lower(),
             )
 
@@ -306,11 +308,12 @@ class EditorialTeamOrchestrator:
             temperature: float = 0.7,
             max_tokens: int = 1800,
             response_format: dict[str, Any] | None = None,
-            stream_as: Literal["text_delta", "thought_delta", "outline_delta"] = "thought_delta",
+            stream_as: Literal["text_delta", "thought_delta", "outline_delta", "none"],
         ) -> _StreamCollectResult:
             nonlocal total_in, total_cached, total_out
             parts: list[str] = []
             reasoning_parts: list[str] = []
+            pending_critic_json = ""
             finish_reason: str | None = None
             seg_in = 0
             seg_cached = 0
@@ -362,13 +365,17 @@ class EditorialTeamOrchestrator:
                         break
 
                     if chunk.reasoning_delta:
-                        reasoning_parts.append(chunk.reasoning_delta)
-                        await emit("thought_delta", {"content": chunk.reasoning_delta}, agent)
+                        summary = chunk.reasoning_delta
+                        reasoning_parts.append(summary)
+                        if agent == "critic":
+                            summary, pending_critic_json = _split_critic_summary(pending_critic_json + summary)
+                        if summary:
+                            await emit("thought_delta", {"content": summary}, agent)
                     if chunk.content_delta:
                         parts.append(chunk.content_delta)
                         if stream_as == "text_delta":
                             await emit("text_delta", {"content": chunk.content_delta}, agent)
-                        elif stream_as == "outline_delta":
+                        elif stream_as in ("outline_delta", "thought_delta"):
                             await emit(
                                 "thought_delta",
                                 {"content": chunk.content_delta},
@@ -681,7 +688,7 @@ class EditorialTeamOrchestrator:
                         )
 
                 state.draft_text = collected.text
-
+                state.current_node = "CRITIC"
                 state.step_no += 1
                 await self._checkpoints.save(
                     run_id=state.run_id,
@@ -699,56 +706,25 @@ class EditorialTeamOrchestrator:
                     },
                     "writer",
                 )
-                state.current_node = "CRITIC"
-
             if state.current_node == "CRITIC":
                 critic_msgs = self._build_critic_messages(state)
                 critic_model = state.model_plan.get("critic", "critic-reasoner")
-                critic_json_fmt = {"type": "json_object"}
-                collected = await _collect_stream(
-                    agent="critic",
-                    model_alias=critic_model,
-                    messages=critic_msgs,
-                    temperature=0.1,
-                    max_tokens=2048,
-                    response_format=critic_json_fmt,
-                    stream_as="thought_delta",
-                )
-                if collected.ctrl in ("PAUSE", "CANCEL"):
-                    return self._make_result(
-                        "PAUSED" if collected.ctrl == "PAUSE" else "CANCELLED",
-                        state,
-                        total_in,
-                        total_cached,
-                        total_out,
-                    )
-                critic_raw = collected.text
-                if (
-                    _extract_critic_json_obj(critic_raw) is None
-                    and _extract_critic_json_obj(collected.reasoning_text) is not None
-                ):
-                    critic_raw = collected.reasoning_text
-
-                if _extract_critic_json_obj(critic_raw) is None and critic_model != "writer-main":
-                    await emit(
-                        "thought_delta",
-                        {
-                            "content": (
-                                f"\n[审稿输出保护] {critic_model} 未返回完整审稿 JSON"
-                                f"（finish_reason={collected.finish_reason or 'unknown'}），"
-                                "自动切换至 writer-main 完成审稿\n"
-                            )
-                        },
-                        "critic",
-                    )
+                critic_models = [critic_model] if critic_model == "writer-main" else [critic_model, "writer-main"]
+                for model in critic_models:
+                    if model != critic_model:
+                        await emit(
+                            "thought_delta",
+                            {"content": "\n上一次校对未能完成，正在重新核查。\n"},
+                            "critic",
+                        )
                     collected = await _collect_stream(
                         agent="critic",
-                        model_alias="writer-main",
+                        model_alias=model,
                         messages=critic_msgs,
                         temperature=0.1,
                         max_tokens=2048,
-                        response_format=critic_json_fmt,
-                        stream_as="thought_delta",
+                        response_format={"type": "json_object"},
+                        stream_as="none",
                     )
                     if collected.ctrl in ("PAUSE", "CANCEL"):
                         return self._make_result(
@@ -759,6 +735,11 @@ class EditorialTeamOrchestrator:
                             total_out,
                         )
                     critic_raw = collected.text
+                    if _extract_critic_json_obj(critic_raw) is not None:
+                        break
+                    if _extract_critic_json_obj(collected.reasoning_text) is not None:
+                        critic_raw = collected.reasoning_text
+                        break
 
                 parsed_review = _parse_critic_json(
                     critic_raw,
@@ -768,9 +749,7 @@ class EditorialTeamOrchestrator:
                 if parsed_review.get("inconclusive") and state.draft_text.strip():
                     await emit(
                         "thought_delta",
-                        {
-                            "content": "\n[审稿保护] 审校输出不完整，已保留当前正文稿件，不触发强制返工。\n"
-                        },
+                        {"content": "\n本次校对未能得出完整结论，已保留当前稿件。\n"},
                         "critic",
                     )
                     state.critic_score = 80
@@ -783,6 +762,12 @@ class EditorialTeamOrchestrator:
                     state.critic_issues = list(parsed_review["issues"])
                     state.critic_guidance = str(parsed_review["revision_guidance"])
 
+                reviewed_revision = state.revision_count
+                if not state.critic_passed and reviewed_revision < state.max_revisions:
+                    state.revision_count += 1
+                    state.current_node = "WRITER"
+                else:
+                    state.current_node = "DONE"
                 state.step_no += 1
                 await self._checkpoints.save(
                     run_id=state.run_id,
@@ -798,14 +783,14 @@ class EditorialTeamOrchestrator:
                         "score": state.critic_score,
                         "issues": state.critic_issues,
                         "revision_guidance": state.critic_guidance,
-                        "revision_count": state.revision_count,
+                        "revision_count": reviewed_revision,
                         "max_revisions": state.max_revisions,
+                        **({"inconclusive": True} if parsed_review.get("inconclusive") else {}),
                     },
                     "critic",
                 )
 
-                if not state.critic_passed and state.revision_count < state.max_revisions:
-                    state.revision_count += 1
+                if state.current_node == "WRITER":
                     await emit(
                         "agent_handoff",
                         {
@@ -818,10 +803,6 @@ class EditorialTeamOrchestrator:
                         },
                         "critic",
                     )
-                    state.current_node = "WRITER"
-                else:
-                    state.current_node = "DONE"
-                    break
 
         return self._make_result("COMPLETED", state, total_in, total_cached, total_out)
 
@@ -1431,6 +1412,22 @@ def _extract_beats(outline_text: str) -> list[str]:
     return beats[:8] if beats else ([outline_text[:200]] if outline_text.strip() else [])
 
 
+def _split_critic_summary(text: str) -> tuple[str, str]:
+    """Some providers put the verdict in reasoning. Hold possible JSON across chunks."""
+    visible: list[str] = []
+    while match := re.search(r'{\s*(?:"|$)', text):
+        visible.append(text[:match.start()])
+        text = text[match.start():]
+        try:
+            obj, end = json.JSONDecoder(strict=False).raw_decode(text)
+        except ValueError:
+            return "".join(visible), text
+        if not {"passed", "score", "issues", "revision_guidance"}.intersection(obj):
+            visible.append(text[:end])
+        text = text[end:]
+    return "".join(visible) + text, ""
+
+
 def _extract_critic_json_obj(raw: str) -> dict[str, Any] | None:
     if not raw or not raw.strip():
         return None
@@ -1479,7 +1476,7 @@ def _extract_critic_json_obj(raw: str) -> dict[str, Any] | None:
     for obj in reversed(candidates):
         if "passed" in obj or "score" in obj or "issues" in obj:
             return obj
-    return candidates[-1] if candidates else None
+    return None
 
 
 def _parse_critic_json(
@@ -1509,18 +1506,15 @@ def _parse_critic_json(
             "revision_guidance": guidance,
         }
 
-    if not raw.strip() or finish_reason == "length":
-        return {
-            "passed": False,
-            "score": 50,
-            "issues": ["审稿输出被截断或为空，未完成有效连贯性核查"],
-            "revision_guidance": "请对照批准大纲与前文设定重新核查并完善正文。",
-            "inconclusive": True,
-        }
-
+    issue = (
+        "校对内容被截断，未完成连贯性核查"
+        if finish_reason == "length"
+        else "未收到完整的校对结论"
+    )
     return {
-        "passed": True,
-        "score": 80,
-        "issues": [],
-        "revision_guidance": "",
+        "passed": False,
+        "score": 50,
+        "issues": [issue],
+        "revision_guidance": "请对照批准大纲与前文设定重新核查并完善正文。",
+        "inconclusive": True,
     }
