@@ -14,6 +14,7 @@ from foliarc_agent.rag.vector_store import (
     VectorSearchHit,
     VectorStore,
 )
+from foliarc_agent.streaming.llm_client import build_chat_completion_payload
 
 SCOPE_WEIGHTS: dict[str, float] = {
     "BOOK": 1.25,
@@ -354,24 +355,27 @@ class HybridRagRetriever:
         )
         user_msg = f"当前上下文片段：\n{chapter_context[-600:]}\n\n原始查询：{query}"
         url = f"{self._settings.llm_base_url.rstrip('/')}/chat/completions"
+        payload = build_chat_completion_payload(
+            self._settings,
+            model_alias="fast-router",
+            messages=[
+                {"role": "system", "content": prompt},
+                {"role": "user", "content": user_msg},
+            ],
+            temperature=0.1,
+            max_tokens=160,
+            stream=False,
+        )
         try:
-            async with httpx.AsyncClient(timeout=httpx.Timeout(12.0)) as client:
+            async with httpx.AsyncClient(timeout=httpx.Timeout(25.0, connect=10.0)) as client:
                 resp = await client.post(
                     url,
                     headers={"Authorization": f"Bearer {self._settings.llm_api_key}"},
-                    json={
-                        "model": self._settings.llm_model_fast_router,
-                        "messages": [
-                            {"role": "system", "content": prompt},
-                            {"role": "user", "content": user_msg},
-                        ],
-                        "temperature": 0.1,
-                        "max_tokens": 160,
-                    },
+                    json=payload,
                 )
                 if resp.status_code != 200:
                     return []
-                raw = resp.json()["choices"][0]["message"]["content"].strip()
+                raw = str(resp.json()["choices"][0]["message"].get("content") or "").strip()
                 start = raw.find("[")
                 end = raw.rfind("]")
                 if start >= 0 and end > start:

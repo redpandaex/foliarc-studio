@@ -79,6 +79,7 @@ public final class RunDtos {
             UUID id,
             UUID bookId,
             UUID chapterId,
+            UUID sectionId,
             String mode,
             String action,
             String modelAlias,

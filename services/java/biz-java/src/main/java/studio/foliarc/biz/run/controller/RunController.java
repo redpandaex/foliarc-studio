@@ -42,9 +42,10 @@ public class RunController {
     public List<RunDtos.RunResponse> listRuns(
             @AuthenticationPrincipal AuthenticatedUser actor,
             @RequestParam UUID bookId,
-            @RequestParam(required = false) UUID chapterId
+            @RequestParam(required = false) UUID chapterId,
+            @RequestParam(required = false) UUID sectionId
     ) {
-        return runService.listRuns(actor.userId(), bookId, chapterId);
+        return runService.listRuns(actor.userId(), bookId, chapterId, sectionId);
     }
 
     @GetMapping("/{runId}")

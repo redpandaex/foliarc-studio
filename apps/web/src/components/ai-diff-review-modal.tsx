@@ -382,10 +382,7 @@ export function AiDiffReviewModal({
             </DialogClose>
             <Button
               size="sm"
-              onClick={() => {
-                onApply(mergedText);
-                onClose();
-              }}
+              onClick={() => onApply(mergedText)}
             >
               {applyTargetLabel}
             </Button>

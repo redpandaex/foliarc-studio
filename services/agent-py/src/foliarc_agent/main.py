@@ -68,9 +68,25 @@ class InternalSandboxExecRequest(BaseModel):
     timeout_seconds: float = Field(default=6.0, ge=1.0, le=20.0)
 
 
+_DEFAULT_DEV_INTERNAL_TOKEN = "foliarc-internal-dev-token-change-me"
+
+
+def validate_runtime_security(settings: Any) -> None:
+    """Reject placeholder internal service tokens outside local development/test environments."""
+    env_name = str(getattr(settings, "app_env", "dev")).strip().lower()
+    if env_name in {"dev", "development", "local", "test"}:
+        return
+    token = str(getattr(settings, "internal_service_token", "")).strip()
+    if not token or token == _DEFAULT_DEV_INTERNAL_TOKEN or len(token) < 16:
+        raise RuntimeError(
+            "Refusing to start agent-py in non-dev environment with placeholder or weak INTERNAL_SERVICE_TOKEN."
+        )
+
+
 @asynccontextmanager
 async def lifespan(app: FastAPI):
     settings = get_settings()
+    validate_runtime_security(settings)
     redis = Redis.from_url(settings.redis_url, decode_responses=True)
     embedder = EmbeddingProvider(settings)
     reranker = RerankProvider(settings)

@@ -34,10 +34,17 @@ export interface SelectionEditTask {
   end: number;
 }
 
+export interface AiDraftSource {
+  chapterId: string | null;
+  sectionId: string | null;
+  selectionTask: SelectionEditTask | null;
+}
+
 interface AiCopilotPanelProps {
   bookId: string;
   chapterId: string | null;
   sectionId?: string | null;
+  directorSectionId?: string | null;
   chapterNo?: number | null;
   chapterContent: string;
   compact?: boolean;
@@ -55,15 +62,10 @@ interface AiCopilotPanelProps {
     nonce: number;
     text: string;
   } | null;
-  onReviewDiff?: (payload: {
-    originalText: string;
-    proposedText: string;
-    mode: "FULL" | "SELECTION";
-    selectionRange?: { start: number; end: number };
-  }) => void;
-  onAppendText: (text: string) => void;
-  onReplaceText: (text: string) => void;
-  onRunStateChange?: (chapterId: string | null, state: StreamConnectionState) => void;
+  onReviewDiff?: (text: string, source: AiDraftSource) => void;
+  onAppendText: (text: string, source: AiDraftSource) => void;
+  onReplaceText: (text: string, source: AiDraftSource) => void;
+  onRunStateChange?: (chapterId: string | null, unitKey: string | null, state: StreamConnectionState) => void;
 }
 
 interface CriticInfo {
@@ -82,6 +84,9 @@ interface OutlineApprovalState {
 }
 
 interface PersistedRunSnapshot {
+  chapterId?: string | null;
+  sectionId?: string | null;
+  selectionTask: SelectionEditTask | null;
   runId: string;
   mode: RunMode;
   action: RunAction;
@@ -153,8 +158,8 @@ const THOUGHT_AGENT_LABEL: Record<string, string> = {
   critic: "连贯性审稿",
 };
 
-function storageKey(bookId: string, chapterId: string | null): string {
-  return `foliarc:sse_run:${bookId}:${chapterId ?? "book"}`;
+function storageKey(bookId: string, unitKey: string | null): string {
+  return `foliarc:sse_run:${bookId}:${unitKey ?? "book"}`;
 }
 
 function isActiveStreamState(state: StreamConnectionState): boolean {
@@ -247,6 +252,7 @@ export function AiCopilotPanel({
   bookId,
   chapterId,
   sectionId,
+  directorSectionId,
   chapterNo,
   chapterContent,
   compact = false,
@@ -263,6 +269,12 @@ export function AiCopilotPanel({
   onRunStateChange,
 }: AiCopilotPanelProps) {
   const toast = useToast();
+  const unitKey = sectionId ? `${chapterId}:${sectionId}` : chapterId;
+  const belongsToUnit = useCallback((run: AgentRunItem) =>
+    run.bookId === bookId && run.chapterId === chapterId && run.sectionId === (sectionId ?? null),
+  [bookId, chapterId, sectionId]);
+  const mountedRef = useRef(false);
+  const recoveryGenerationRef = useRef(0);
   const [mode, setMode] = useState<RunMode>("MULTI_AGENT");
   const [action, setAction] = useState<RunAction>("CONTINUE");
   const [modelAlias, setModelAlias] = useState("writer-main");
@@ -272,7 +284,7 @@ export function AiCopilotPanel({
   const directorData = useDirectorOptions({
     bookId,
     chapterId,
-    sectionId: sectionId ?? null,
+    sectionId: directorSectionId ?? sectionId ?? null,
     chapterNo: chapterNo ?? null,
     visibility,
     refreshSignal: visualRefreshSignal,
@@ -285,7 +297,16 @@ export function AiCopilotPanel({
   >([]);
   const [revisedInstruction, setRevisedInstruction] = useState("");
 
-  const [runId, setRunId] = useState<string | null>(null);
+  const [outputRun, setOutputRun] = useState<{ id: string; source: AiDraftSource } | null>(null);
+  const runId = outputRun?.id;
+  const source = outputRun?.source;
+  const runSelection = source?.selectionTask ?? null;
+  const bindOutput = useCallback((run: AgentRunItem, task?: SelectionEditTask | null) => {
+    setOutputRun({
+      id: run.id,
+      source: { chapterId: run.chapterId, sectionId: run.sectionId ?? null, selectionTask: task ?? null },
+    });
+  }, []);
   const [connState, setConnState] = useState<StreamConnectionState>("idle");
   const [statusMessage, setStatusDetail] = useState<string | { error: string } | null>(null);
   const statusDetail = typeof statusMessage === "string" ? statusMessage : statusMessage?.error;
@@ -391,18 +412,19 @@ export function AiCopilotPanel({
   const writeSnapshotToStorage = useCallback(
     (snapshot: PersistedRunSnapshot | null) => {
       if (typeof window === "undefined") return;
-      const key = storageKey(bookId, chapterId);
-      if (!snapshot) {
-        window.sessionStorage.removeItem(key);
-        return;
-      }
+      const key = storageKey(bookId, unitKey);
       try {
-        window.sessionStorage.setItem(key, JSON.stringify(snapshot));
+        if (snapshot) {
+          window.sessionStorage.setItem(key, JSON.stringify({ ...snapshot, chapterId, sectionId: sectionId ?? null }));
+        } else {
+          window.sessionStorage.removeItem(key);
+        }
+        return true;
       } catch {
-        // Ignore storage quota errors
+        return false;
       }
     },
-    [bookId, chapterId],
+    [bookId, chapterId, sectionId, unitKey],
   );
 
   const flushSnapshotNow = useCallback(
@@ -449,9 +471,9 @@ export function AiCopilotPanel({
   const updateConnState = useCallback(
     (nextState: StreamConnectionState) => {
       setConnState(nextState);
-      onRunStateChangeRef.current?.(chapterId, nextState);
+      onRunStateChangeRef.current?.(chapterId, unitKey, nextState);
     },
-    [chapterId],
+    [chapterId, unitKey],
   );
 
   const attachStream = useCallback(
@@ -459,6 +481,7 @@ export function AiCopilotPanel({
       targetRunId: string,
       cursor: string | null,
       seed: {
+        selectionTask: SelectionEditTask | null;
         mode: RunMode;
         action: RunAction;
         modelAlias: string;
@@ -476,6 +499,7 @@ export function AiCopilotPanel({
       },
     ) => {
       sseHandleRef.current?.disconnect();
+      if (!mountedRef.current) return;
       seenSeqRef.current = seed.seq;
       lastEventIdRef.current = cursor;
       lastSeqRef.current = seed.seq;
@@ -497,6 +521,7 @@ export function AiCopilotPanel({
 
       const buildSnap = (nextState: StreamConnectionState): PersistedRunSnapshot => ({
         runId: targetRunId,
+        selectionTask: seed.selectionTask,
         mode: seed.mode,
         action: seed.action,
         modelAlias: seed.modelAlias,
@@ -538,11 +563,13 @@ export function AiCopilotPanel({
         url: getRunStreamUrl(targetRunId),
         initialLastEventId: cursor,
         onLastEventId(id) {
+          if (!mountedRef.current) return;
           accLastEventId = id;
           lastEventIdRef.current = id;
           scheduleSnapshotPersist(buildSnap(accState));
         },
         onStateChange(nextState, meta) {
+          if (!mountedRef.current) return;
           accState = nextState;
           updateConnState(nextState);
           if (meta?.detail) {
@@ -555,7 +582,7 @@ export function AiCopilotPanel({
           flushSnapshotNow(buildSnap(nextState));
         },
         onEvent(envelope: SseEnvelope) {
-          if (envelope.type === "ping") {
+          if (!mountedRef.current || envelope.type === "ping") {
             return;
           }
           if (envelope.seq > 0 && envelope.seq <= seenSeqRef.current) {
@@ -736,10 +763,12 @@ export function AiCopilotPanel({
     latestSnapshotRef.current = null;
     userToggledThoughtRef.current = false;
 
-    let active = true;
+    mountedRef.current = true;
+    const generation = ++recoveryGenerationRef.current;
+    const isCurrent = () => mountedRef.current && recoveryGenerationRef.current === generation;
 
     const resetIdle = () => {
-      setRunId(null);
+      setOutputRun(null);
       lastEventIdRef.current = null;
       lastSeqRef.current = 0;
       setGeneratedText("");
@@ -761,27 +790,51 @@ export function AiCopilotPanel({
     };
 
     const restore = async () => {
-      const key = storageKey(bookId, chapterId);
+      const key = storageKey(bookId, unitKey);
+      const legacyKey = storageKey(bookId, chapterId);
       let saved: PersistedRunSnapshot | null = null;
-      if (typeof window !== "undefined") {
-        const raw = window.sessionStorage.getItem(key);
+      let readKey = key;
+      try {
+        let raw = window.sessionStorage.getItem(key);
+        if (!raw && legacyKey !== key) {
+          readKey = legacyKey;
+          raw = window.sessionStorage.getItem(legacyKey);
+        }
         if (raw) {
-          try {
-            saved = JSON.parse(raw) as PersistedRunSnapshot;
-          } catch {
-            window.sessionStorage.removeItem(key);
+          const candidate = JSON.parse(raw) as PersistedRunSnapshot;
+          if (candidate?.runId && candidate.sectionId === (sectionId ?? null) &&
+              (candidate.chapterId === undefined || candidate.chapterId === chapterId)) {
+            saved = candidate;
           }
         }
+      } catch {
+        // Storage may be unavailable. Recovery can still use the server.
       }
 
       let recent: AgentRunItem[] = [];
-      let backendReachable = true;
       try {
-        recent = await runsApi.list(bookId, chapterId ?? undefined);
+        recent = (await runsApi.list(bookId, chapterId ?? undefined, sectionId)).filter(belongsToUnit);
       } catch {
-        backendReachable = false;
+        // A snapshot may still be verified by requesting its run directly.
       }
-      if (!active) return;
+      if (!isCurrent()) return;
+      let matchedRun = recent.find((run) => run.id === saved?.runId);
+      if (saved && !matchedRun) {
+        try {
+          const run = await runsApi.get(saved.runId);
+          if (run.id === saved.runId && belongsToUnit(run)) {
+            matchedRun = run;
+            recent.push(run);
+          }
+        } catch {
+          // Leave the snapshot available for a future verified recovery.
+        }
+        if (!isCurrent()) return;
+      }
+      if (!matchedRun) saved = null;
+      if (saved && readKey !== key && writeSnapshotToStorage(saved)) {
+        window.sessionStorage.removeItem(readKey);
+      }
 
       // 1. If backend has an in-flight run (RUNNING / QUEUED), ALWAYS reconnect SSE!
       const liveRun = recent.find(
@@ -805,7 +858,7 @@ export function AiCopilotPanel({
         const seedStages = canIncrementalResume ? (sameSaved?.completedStages ?? []) : [];
         const seedCritic = canIncrementalResume ? (sameSaved?.criticInfo ?? null) : null;
 
-        setRunId(liveRun.id);
+        bindOutput(liveRun, sameSaved?.selectionTask);
         setMode(seedMode);
         setAction(seedAction);
         setModelAlias(seedModel);
@@ -823,6 +876,7 @@ export function AiCopilotPanel({
         setStatusDetail("已自动恢复进行中的创作任务...");
 
         attachStream(liveRun.id, canIncrementalResume ? (sameSaved?.lastEventId ?? null) : null, {
+          selectionTask: sameSaved?.selectionTask ?? null,
           mode: seedMode,
           action: seedAction,
           modelAlias: seedModel,
@@ -852,7 +906,7 @@ export function AiCopilotPanel({
           ? Array.from(new Set([...(sameSaved?.completedStages ?? []), "director"]))
           : (sameSaved?.completedStages ?? []);
 
-        setRunId(pausedRun.id);
+        bindOutput(pausedRun, sameSaved?.selectionTask);
         setMode(nextMode);
         setAction(pausedRun.action);
         setModelAlias(pausedRun.modelAlias);
@@ -879,6 +933,7 @@ export function AiCopilotPanel({
 
         flushSnapshotNow({
           runId: pausedRun.id,
+          selectionTask: sameSaved?.selectionTask ?? null,
           mode: nextMode,
           action: pausedRun.action,
           modelAlias: pausedRun.modelAlias,
@@ -899,139 +954,67 @@ export function AiCopilotPanel({
       }
 
       // 3. No active/paused run on backend: reconcile saved snapshot (handles run completing while page refreshed)
-      if (saved) {
-        let matchedRun = recent.find((r) => r.id === saved.runId) ?? null;
-        if (!matchedRun && backendReachable && isActiveStreamState(saved.state)) {
-          try {
-            matchedRun = await runsApi.get(saved.runId);
-          } catch {
-            matchedRun = null;
-          }
-          if (!active) return;
-        }
+      if (saved && matchedRun) {
+        const finalText =
+          matchedRun.accumulatedText && matchedRun.accumulatedText.length >= saved.text.length
+            ? matchedRun.accumulatedText
+            : saved.text;
+        const wasInFlight = isActiveStreamState(saved.state);
 
-        if (!backendReachable && isActiveStreamState(saved.state)) {
-          // Temporary network hiccup while loading run list: still try resuming saved SSE
-          setRunId(saved.runId);
-          setMode(saved.mode ?? "MULTI_AGENT");
-          setAction(saved.action);
-          setModelAlias(saved.modelAlias);
-          setInstruction(saved.instruction);
-          lastEventIdRef.current = saved.lastEventId;
-          lastSeqRef.current = saved.lastSeq;
-          setGeneratedText(saved.text);
-          setThoughtText(saved.thought);
-          setLiveOutlineText(saved.liveOutline ?? "");
-          setControlsExpanded(false);
-          setActiveAgent(saved.activeAgent ?? null);
-          setCompletedStages(saved.completedStages ?? []);
-          setCriticInfo(saved.criticInfo ?? null);
-          setOutlineApproval(null);
-          setStatusDetail("正在自动续接上次创作任务...");
-          attachStream(saved.runId, saved.lastEventId, {
-            mode: saved.mode ?? "MULTI_AGENT",
-            action: saved.action,
-            modelAlias: saved.modelAlias,
-            instruction: saved.instruction,
-            text: saved.text,
-            thought: saved.thought,
-            liveCriticThought: saved.liveCriticThought,
-            liveOutline: saved.liveOutline ?? "",
-            seq: saved.lastSeq,
-            activeAgent: saved.activeAgent,
-            completedStages: saved.completedStages,
-            criticInfo: saved.criticInfo,
+        bindOutput(matchedRun, saved.selectionTask);
+        setMode((matchedRun.mode ?? saved.mode ?? "MULTI_AGENT") as RunMode);
+        setAction(matchedRun.action);
+        setModelAlias(matchedRun.modelAlias);
+        setInstruction(matchedRun.instruction);
+        lastEventIdRef.current = matchedRun.lastEventId ?? saved.lastEventId;
+        lastSeqRef.current = Math.max(matchedRun.lastSeq, saved.lastSeq);
+        setGeneratedText(finalText);
+        setThoughtText(saved.thought);
+        setLiveOutlineText("");
+        setControlsExpanded(false);
+        setShowThought(false);
+        setCriticInfo(saved.criticInfo ?? null);
+        setOutlineApproval(null);
+
+        if (matchedRun.status === "COMPLETED") {
+          const doneStages = ["director", "lorekeeper", "writer", "critic"];
+          setCompletedStages(doneStages);
+          updateConnState("completed");
+          setStatusDetail(wasInFlight ? "上次创作已在后台完成，可直接采纳正文" : null);
+          flushSnapshotNow({
+            ...saved,
+            lastEventId: matchedRun.lastEventId ?? saved.lastEventId,
+            lastSeq: Math.max(matchedRun.lastSeq, saved.lastSeq),
+            text: finalText,
+            liveOutline: "",
+            state: "completed",
+            completedStages: doneStages,
+            outlineApproval: null,
           });
           return;
         }
-
-        if (matchedRun) {
-          const finalText =
-            matchedRun.accumulatedText && matchedRun.accumulatedText.length >= saved.text.length
-              ? matchedRun.accumulatedText
-              : saved.text;
-          const wasInFlight = isActiveStreamState(saved.state);
-
-          setRunId(matchedRun.id);
-          setMode((matchedRun.mode ?? saved.mode ?? "MULTI_AGENT") as RunMode);
-          setAction(matchedRun.action);
-          setModelAlias(matchedRun.modelAlias);
-          setInstruction(matchedRun.instruction);
-          lastEventIdRef.current = matchedRun.lastEventId ?? saved.lastEventId;
-          lastSeqRef.current = Math.max(matchedRun.lastSeq, saved.lastSeq);
-          setGeneratedText(finalText);
-          setThoughtText(saved.thought);
-          setLiveOutlineText("");
-          setControlsExpanded(false);
-          setShowThought(false);
-          setCriticInfo(saved.criticInfo ?? null);
-          setOutlineApproval(null);
-
-          if (matchedRun.status === "COMPLETED") {
-            const doneStages = ["director", "lorekeeper", "writer", "critic"];
-            setCompletedStages(doneStages);
-            updateConnState("completed");
-            setStatusDetail(wasInFlight ? "上次创作已在后台完成，可直接采纳正文" : null);
-            flushSnapshotNow({
-              ...saved,
-              lastEventId: matchedRun.lastEventId ?? saved.lastEventId,
-              lastSeq: Math.max(matchedRun.lastSeq, saved.lastSeq),
-              text: finalText,
-              liveOutline: "",
-              state: "completed",
-              completedStages: doneStages,
-              outlineApproval: null,
-            });
-            return;
-          }
-          if (matchedRun.status === "FAILED") {
-            updateConnState("error");
-            setStatusDetail({ error: formatStreamError(matchedRun.errorMessage) });
-            flushSnapshotNow({
-              ...saved,
-              text: finalText,
-              liveOutline: "",
-              state: "error",
-              outlineApproval: null,
-            });
-            return;
-          }
-          if (matchedRun.status === "CANCELLED") {
-            updateConnState("cancelled");
-            setStatusDetail("该次创作已取消");
-            flushSnapshotNow({
-              ...saved,
-              text: finalText,
-              liveOutline: "",
-              state: "cancelled",
-              outlineApproval: null,
-            });
-            return;
-          }
+        if (matchedRun.status === "FAILED") {
+          updateConnState("error");
+          setStatusDetail({ error: formatStreamError(matchedRun.errorMessage) });
+          flushSnapshotNow({
+            ...saved,
+            text: finalText,
+            liveOutline: "",
+            state: "error",
+            outlineApproval: null,
+          });
+          return;
         }
-
-        // Keep previously completed output visible if still in sessionStorage
-        if (saved.state === "completed" && saved.text) {
-          setRunId(saved.runId);
-          setMode(saved.mode ?? "MULTI_AGENT");
-          setAction(saved.action);
-          setModelAlias(saved.modelAlias);
-          setInstruction(saved.instruction);
-          lastEventIdRef.current = saved.lastEventId;
-          lastSeqRef.current = saved.lastSeq;
-          setGeneratedText(saved.text);
-          setThoughtText(saved.thought);
-          setLiveOutlineText("");
-          setControlsExpanded(false);
-          setShowThought(false);
-          setActiveAgent(saved.activeAgent ?? null);
-          setCompletedStages(saved.completedStages ?? ["director", "lorekeeper", "writer", "critic"]);
-          setCriticInfo(saved.criticInfo ?? null);
-          setHitRelationIds(saved.hitRelationIds ?? []);
-          setOutlineApproval(null);
-          updateConnState("completed");
-          setStatusDetail(null);
-          latestSnapshotRef.current = saved;
+        if (matchedRun.status === "CANCELLED") {
+          updateConnState("cancelled");
+          setStatusDetail("该次创作已取消");
+          flushSnapshotNow({
+            ...saved,
+            text: finalText,
+            liveOutline: "",
+            state: "cancelled",
+            outlineApproval: null,
+          });
           return;
         }
       }
@@ -1042,7 +1025,7 @@ export function AiCopilotPanel({
     void restore();
 
     return () => {
-      active = false;
+      mountedRef.current = false;
       if (latestSnapshotRef.current) {
         writeSnapshotToStorage(latestSnapshotRef.current);
       }
@@ -1053,9 +1036,10 @@ export function AiCopilotPanel({
       sseHandleRef.current?.disconnect();
       sseHandleRef.current = null;
     };
-  }, [bookId, chapterId, attachStream, flushSnapshotNow, updateConnState, writeSnapshotToStorage]);
+  }, [bookId, chapterId, sectionId, unitKey, belongsToUnit, bindOutput, attachStream, flushSnapshotNow, updateConnState, writeSnapshotToStorage]);
 
   async function handleStart() {
+    recoveryGenerationRef.current += 1;
     setBusyControl(true);
     setActiveTray("none");
     setStatusDetail("正在启动创作...");
@@ -1121,9 +1105,12 @@ export function AiCopilotPanel({
         foreshadowingDirectives:
           foreshadowingDirectives.length > 0 ? foreshadowingDirectives : undefined,
       });
-      setRunId(created.id);
+      if (!mountedRef.current) return;
+      if (!belongsToUnit(created)) throw new Error("创作任务与当前章节或小节不匹配");
+      bindOutput(created, selectionTask);
       flushSnapshotNow({
         runId: created.id,
+        selectionTask: selectionTask ?? null,
         mode: effectiveMode,
         action: effectiveAction,
         modelAlias,
@@ -1140,6 +1127,7 @@ export function AiCopilotPanel({
         outlineApproval: null,
       });
       attachStream(created.id, null, {
+        selectionTask: selectionTask ?? null,
         mode: effectiveMode,
         action: effectiveAction,
         modelAlias,
@@ -1179,12 +1167,14 @@ export function AiCopilotPanel({
     try {
       const nextInstruction = revisedInstruction.trim() || instruction;
       const resumed = await runsApi.resume(runId, revisedInstruction.trim() || undefined);
+      if (!mountedRef.current) return;
       setInstruction(resumed.instruction);
       setRevisedInstruction("");
       const cursor = lastEventIdRef.current;
       const curSeq = lastSeqRef.current;
       flushSnapshotNow({
         runId,
+        selectionTask: runSelection,
         mode,
         action,
         modelAlias,
@@ -1202,6 +1192,7 @@ export function AiCopilotPanel({
         outlineApproval: null,
       });
       attachStream(runId, cursor, {
+        selectionTask: runSelection,
         mode,
         action,
         modelAlias,
@@ -1239,6 +1230,7 @@ export function AiCopilotPanel({
         editedOutline: editedOutline.trim() || outlineApproval?.outlineText || "",
         feedback: approvalFeedback.trim() || undefined,
       });
+      if (!mountedRef.current) return;
       setOutlineApproval(null);
       setLiveOutlineText("");
       setApprovalFeedback("");
@@ -1249,6 +1241,7 @@ export function AiCopilotPanel({
       const curSeq = lastSeqRef.current;
       flushSnapshotNow({
         runId,
+        selectionTask: runSelection,
         mode,
         action,
         modelAlias,
@@ -1265,6 +1258,7 @@ export function AiCopilotPanel({
         outlineApproval: null,
       });
       attachStream(runId, cursor, {
+        selectionTask: runSelection,
         mode,
         action,
         modelAlias,
@@ -1291,6 +1285,7 @@ export function AiCopilotPanel({
     setBusyControl(true);
     try {
       await runsApi.cancel(runId);
+      if (!mountedRef.current) return;
       if (connState === "paused") {
         updateConnState("cancelled");
         setOutlineApproval(null);
@@ -1308,7 +1303,7 @@ export function AiCopilotPanel({
   function handleClear() {
     sseHandleRef.current?.disconnect();
     flushSnapshotNow(null);
-    setRunId(null);
+    setOutputRun(null);
     lastEventIdRef.current = null;
     lastSeqRef.current = 0;
     setGeneratedText("");
@@ -1339,8 +1334,8 @@ export function AiCopilotPanel({
 
   function handleApplySelectedDiff() {
     const chosen = generatedParagraphs.filter((_, idx) => acceptedParagraphs[idx] !== false);
-    if (chosen.length === 0) return;
-    onAppendText(chosen.join("\n\n"));
+    if (!source || chosen.length === 0) return;
+    onAppendText(chosen.join("\n\n"), source);
     setDiffReviewOpen(false);
   }
 
@@ -2151,31 +2146,21 @@ export function AiCopilotPanel({
       )}
 
       {/* Adopt Output Actions */}
-      {generatedText && !isRunning && (
+      {source && generatedText && !isRunning && (
         <div className="space-y-1.5 border-t border-border bg-card p-3">
-          {selectionTask && onReviewDiff ? (
+          {runSelection && onReviewDiff ? (
             <div className="flex gap-1.5">
               <Button
                 size="sm"
                 className="flex-1"
-                onClick={() =>
-                  onReviewDiff({
-                    originalText: selectionTask.text,
-                    proposedText: generatedText,
-                    mode: "SELECTION",
-                    selectionRange: {
-                      start: selectionTask.start,
-                      end: selectionTask.end,
-                    },
-                  })
-                }
+                onClick={() => onReviewDiff(generatedText, source)}
               >
                 审阅后替换选段
               </Button>
               <Button
                 size="sm"
                 variant="secondary"
-                onClick={() => onAppendText(generatedText)}
+                onClick={() => onAppendText(generatedText, source)}
               >
                 追加末尾
               </Button>
@@ -2185,7 +2170,7 @@ export function AiCopilotPanel({
               <Button
                 size="sm"
                 className="flex-1"
-                onClick={() => onAppendText(generatedText)}
+                onClick={() => onAppendText(generatedText, source)}
               >
                 追加末尾
               </Button>
@@ -2200,13 +2185,7 @@ export function AiCopilotPanel({
                 <Button
                   size="sm"
                   variant="outline"
-                  onClick={() =>
-                    onReviewDiff({
-                      originalText: chapterContent,
-                      proposedText: generatedText,
-                      mode: "FULL",
-                    })
-                  }
+                  onClick={() => onReviewDiff(generatedText, source)}
                 >
                   审阅后替换
                 </Button>
@@ -2214,7 +2193,7 @@ export function AiCopilotPanel({
                 <Button
                   size="sm"
                   variant="outline"
-                  onClick={() => onReplaceText(generatedText)}
+                  onClick={() => onReplaceText(generatedText, source)}
                 >
                   替换正文
                 </Button>

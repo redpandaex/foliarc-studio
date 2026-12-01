@@ -8,6 +8,7 @@ from typing import Any
 import httpx
 
 from foliarc_agent.config import Settings
+from foliarc_agent.streaming.llm_client import build_chat_completion_payload
 
 logger = logging.getLogger(__name__)
 
@@ -156,22 +157,25 @@ class HierarchicalSummarizer:
 
     async def _call_fast_llm(self, system_prompt: str, user_prompt: str, *, max_tokens: int) -> str:
         url = f"{self._settings.llm_base_url.rstrip('/')}/chat/completions"
-        async with httpx.AsyncClient(timeout=httpx.Timeout(45.0, connect=10.0)) as client:
+        payload = build_chat_completion_payload(
+            self._settings,
+            model_alias="fast-router",
+            messages=[
+                {"role": "system", "content": system_prompt},
+                {"role": "user", "content": user_prompt},
+            ],
+            temperature=0.2,
+            max_tokens=max_tokens,
+            stream=False,
+        )
+        async with httpx.AsyncClient(timeout=httpx.Timeout(60.0, connect=10.0)) as client:
             resp = await client.post(
                 url,
                 headers={"Authorization": f"Bearer {self._settings.llm_api_key}"},
-                json={
-                    "model": self._settings.llm_model_fast_router,
-                    "messages": [
-                        {"role": "system", "content": system_prompt},
-                        {"role": "user", "content": user_prompt},
-                    ],
-                    "temperature": 0.2,
-                    "max_tokens": max_tokens,
-                },
+                json=payload,
             )
             resp.raise_for_status()
-            return str(resp.json()["choices"][0]["message"]["content"]).strip()
+            return str(resp.json()["choices"][0]["message"].get("content") or "").strip()
 
     @staticmethod
     def _fallback_chapter_summary(

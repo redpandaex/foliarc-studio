@@ -18,6 +18,8 @@ import java.util.UUID;
 import org.apache.ibatis.builder.MapperBuilderAssistant;
 import org.junit.jupiter.api.BeforeAll;
 import org.junit.jupiter.api.Test;
+import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.ValueSource;
 import org.mockito.ArgumentCaptor;
 import org.springframework.data.redis.core.StringRedisTemplate;
 import org.springframework.http.HttpStatus;
@@ -399,8 +401,9 @@ class Phase58bForeshadowingAndContinuityTests {
         assertThat(legacy.getTitle()).isEqualTo("额度已满时仍可更新");
     }
 
-    @Test
-    void startAndResumeForwardDirectorPacksAndPersistRunPov() {
+    @ParameterizedTest
+    @ValueSource(booleans = {true, false})
+    void startAndResumeForwardDirectorPacksAndPreserveRunScope(boolean targetSection) {
         var runs = mock(AgentRunMapper.class);
         var lore = mock(LoreService.class);
         var story = storyMemory(lore);
@@ -429,8 +432,10 @@ class Phase58bForeshadowingAndContinuityTests {
                 CircuitBreaker.ofDefaults("director"), Bulkhead.ofDefaults("director"), story);
         service.setChapterSectionMapper(sections);
 
+        UUID requestedSection = targetSection ? section.getId() : null;
+        when(sections.selectOne(any())).thenReturn(section);
         var started = service.startRun(ownerId, new RunDtos.StartRunRequest(bookId, chapter.getId(), "MULTI_AGENT",
-                "CONTINUE", null, "", null, true, section.getId(), " 林青 ",
+                "CONTINUE", null, "", null, true, requestedSection, " 林青 ",
                 List.of(new RunDtos.ForeshadowingDirective(clue.id(), "PLANT", null))));
         var run = ArgumentCaptor.forClass(AgentRunEntity.class);
         verify(runs).insert(run.capture());
@@ -438,10 +443,13 @@ class Phase58bForeshadowingAndContinuityTests {
         assertThat(run.getValue().getForeshadowingDirectivesJson()).contains(clue.id().toString(), "PLANT");
         run.getValue().setStatus("PAUSED");
         when(runs.selectById(started.id())).thenReturn(run.getValue());
-        service.resumeRun(ownerId, started.id(), new RunDtos.ResumeRunRequest("继续"));
+        var resumed = service.resumeRun(ownerId, started.id(), new RunDtos.ResumeRunRequest("继续"));
+        assertThat(started.sectionId()).isEqualTo(requestedSection);
+        assertThat(resumed.sectionId()).isEqualTo(requestedSection);
 
         assertThat(paths).containsExactly("/internal/v1/runs/start", "/internal/v1/runs/" + started.id() + "/resume");
         assertThat(bodies).hasSize(2).allSatisfy(body -> {
+            assertThat(body.get("section_id").asString()).isEqualTo(section.getId().toString());
             assertThat(body.get("pov_character").asString()).isEqualTo("林青");
             assertThat(body.get("foreshadowing_writer_pack").asString()).contains("PLANT", "盒盖裂开").doesNotContain("瓷盒是空的");
             assertThat(body.get("foreshadowing_critic_pack").asString()).contains("瓷盒是空的");

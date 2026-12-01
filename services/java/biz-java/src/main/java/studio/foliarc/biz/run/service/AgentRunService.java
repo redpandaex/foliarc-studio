@@ -187,7 +187,8 @@ public class AgentRunService {
         run.setId(UUID.randomUUID());
         run.setBookId(book.getId());
         run.setChapterId(chapter != null ? chapter.getId() : null);
-        run.setSectionId(section != null ? section.getId() : null);
+        // A chapter-scoped run may still use its default section for writing context.
+        run.setSectionId(req.sectionId());
         run.setPovCharacter(pov);
         run.setForeshadowingDirectivesJson(JSON.writeValueAsString(directives));
         run.setOwnerId(ownerId);
@@ -247,11 +248,12 @@ public class AgentRunService {
         return toResponse(requireOwnedRun(ownerId, runId));
     }
 
-    public List<RunDtos.RunResponse> listRuns(UUID ownerId, UUID bookId, UUID chapterId) {
+    public List<RunDtos.RunResponse> listRuns(UUID ownerId, UUID bookId, UUID chapterId, UUID sectionId) {
         bookService.requireOwnedBook(ownerId, bookId);
         var query = new LambdaQueryWrapper<AgentRunEntity>()
                 .eq(AgentRunEntity::getOwnerId, ownerId)
                 .eq(AgentRunEntity::getBookId, bookId)
+                .eq(sectionId != null, AgentRunEntity::getSectionId, sectionId)
                 .orderByDesc(AgentRunEntity::getCreatedAt)
                 .last("LIMIT 20");
         if (chapterId != null) {
@@ -333,7 +335,6 @@ public class AgentRunService {
         ChapterSectionEntity section = run.getSectionId() == null
                 ? findActiveSection(chapter)
                 : requireSection(book.getId(), run.getSectionId(), run.getChapterId());
-        run.setSectionId(section != null ? section.getId() : null);
 
         String pov = resolvePov(run.getPovCharacter(), section);
         StoryMemoryContextService.FiveLayerContext fiveLayer = resolveFiveLayerContext(
@@ -565,7 +566,7 @@ public class AgentRunService {
             Map<String, Object> body, AgentRunEntity run, ChapterEntity chapter,
             ChapterSectionEntity section, StoryMemoryContextService.FiveLayerContext context
     ) {
-        body.put("section_id", run.getSectionId() == null ? null : run.getSectionId().toString());
+        body.put("section_id", section == null ? null : section.getId().toString());
         long order = StoryMemoryContextService.currentNarrativeOrder(chapter, section);
         body.put("narrative_order", order > 0 ? order : null);
         body.put("precision_mode", context.effectivePrecisionMode());
@@ -757,6 +758,7 @@ public class AgentRunService {
                 r.getId(),
                 r.getBookId(),
                 r.getChapterId(),
+                r.getSectionId(),
                 r.getMode() == null ? "AGENT" : r.getMode(),
                 r.getAction(),
                 r.getModelAlias(),

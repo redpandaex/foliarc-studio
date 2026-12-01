@@ -139,6 +139,40 @@ def effective_max_tokens(settings: Settings, model_alias: str, requested_max_tok
     return resolve_slot_capabilities(settings, model, model_alias).effective_max_tokens(requested_max_tokens)
 
 
+def build_chat_completion_payload(
+    settings: Settings,
+    *,
+    model_alias: str,
+    messages: list[dict[str, Any]],
+    max_tokens: int = 2048,
+    temperature: float = 0.8,
+    stream: bool = False,
+    response_format: dict[str, Any] | None = None,
+    tools: list[dict[str, Any]] | None = None,
+) -> dict[str, Any]:
+    """Builds a slot-capability-aware OpenAI-compatible /chat/completions payload for streaming and non-streaming calls."""
+    model = resolve_model_name(settings, model_alias)
+    capabilities = resolve_slot_capabilities(settings, model, model_alias)
+    payload: dict[str, Any] = {
+        "model": model,
+        "messages": messages,
+        "max_tokens": capabilities.effective_max_tokens(max_tokens),
+    }
+    if stream:
+        payload["stream"] = True
+        payload["stream_options"] = {"include_usage": True}
+    if capabilities.allow_temperature:
+        payload["temperature"] = temperature
+    if response_format is not None and capabilities.allow_json_mode:
+        payload["response_format"] = response_format
+    if capabilities.reasoning_effort:
+        payload["reasoning_effort"] = capabilities.reasoning_effort
+    if tools:
+        payload["tools"] = tools
+        payload["tool_choice"] = "auto"
+    return payload
+
+
 def build_novel_messages(
     *,
     action: RunAction,
@@ -181,6 +215,7 @@ def build_novel_messages(
     ]
     if book_title:
         system_parts.append(f"当前作品：《{book_title}》")
+    anchor_block = ""
     if genre or genre_code:
         profile = GenreProfileRegistry.resolve(genre_code, genre)
         genre_label = genre or profile.display_name
@@ -188,15 +223,18 @@ def build_novel_messages(
             genre_label = f"{genre_label}（标签：{sub_genre_tags.strip()}）"
         system_parts.append(f"题材风格：{genre_label}")
         system_parts.append(profile.format_writer_guard_block())
+        anchor_block = profile.format_style_anchor_block(style_anchors_text)
+    elif style_anchors_text.strip():
+        anchor_block = (
+            "【本书文风锚点（请模仿其句式长短、白描密度、对话节奏与用词克制度，严禁照抄剧情）】\n"
+            + style_anchors_text.strip()[:1000]
+        )
     if story_charter.strip():
         system_parts.append(f"【作品故事宪章（L0 静态底座）】\n{story_charter.strip()[:1200]}")
     elif synopsis:
         system_parts.append(f"故事简介：{synopsis}")
-    if style_anchors_text.strip():
-        system_parts.append(
-            "【本书文风锚点（请模仿其句式长短、白描密度、对话节奏与用词克制度，严禁照抄剧情）】\n"
-            + style_anchors_text.strip()[:1000]
-        )
+    if anchor_block:
+        system_parts.append(anchor_block)
 
     user_parts = []
     if chapter_title:
@@ -266,25 +304,16 @@ class OpenAICompatibleStreamClient:
 
         base_url = self._settings.llm_base_url.rstrip("/")
         url = f"{base_url}/chat/completions"
-        model = resolve_model_name(self._settings, model_alias)
-        capabilities = resolve_slot_capabilities(self._settings, model, model_alias)
-
-        payload: dict[str, Any] = {
-            "model": model,
-            "messages": messages,
-            "max_tokens": capabilities.effective_max_tokens(max_tokens),
-            "stream": True,
-            "stream_options": {"include_usage": True},
-        }
-        if capabilities.allow_temperature:
-            payload["temperature"] = temperature
-        if response_format is not None and capabilities.allow_json_mode:
-            payload["response_format"] = response_format
-        if capabilities.reasoning_effort:
-            payload["reasoning_effort"] = capabilities.reasoning_effort
-        if tools:
-            payload["tools"] = tools
-            payload["tool_choice"] = "auto"
+        payload = build_chat_completion_payload(
+            self._settings,
+            model_alias=model_alias,
+            messages=messages,
+            max_tokens=max_tokens,
+            temperature=temperature,
+            stream=True,
+            response_format=response_format,
+            tools=tools,
+        )
 
         headers = {
             "Authorization": f"Bearer {self._settings.llm_api_key}",

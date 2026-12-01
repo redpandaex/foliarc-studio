@@ -40,7 +40,7 @@ import {
   type EditorFontId,
 } from "@/lib/editor-font-config";
 import { useAuth } from "@/components/auth-provider";
-import { AiCopilotPanel, type SelectionEditTask } from "@/components/ai-copilot-panel";
+import { AiCopilotPanel, type AiDraftSource, type SelectionEditTask } from "@/components/ai-copilot-panel";
 import { AiDiffReviewModal } from "@/components/ai-diff-review-modal";
 import { BookStructureTree } from "@/components/book-structure-tree";
 import { LorePanel } from "@/components/lore-panel";
@@ -79,6 +79,12 @@ import {
 } from "@/lib/api";
 import type { StreamConnectionState } from "@/lib/sse-client";
 import { formatWebError } from "@/lib/error-messages";
+
+type SaveState = "idle" | "dirty" | "saving" | "saved" | "conflict" | "error";
+type SaveResult = "saved" | "conflict" | "failed";
+type SaveOptions = { createSnapshot?: boolean; changeSummary?: string };
+type Draft = { title: string; content: string; status: string };
+const emptyDraft: Draft = { title: "", content: "", status: "DRAFT" };
 
 type WorkbenchView = "editor" | "graph" | "lanes";
 
@@ -387,41 +393,37 @@ function BookWorkbenchContent() {
     setVisualRefreshSignal((n) => n + 1);
   }, []);
 
-  const switchWorkbenchView = useCallback((nextView: WorkbenchView) => {
-    setActiveView(nextView);
-    if (typeof window !== "undefined") {
-      const url = new URL(window.location.href);
-      if (nextView === "editor") {
-        url.searchParams.delete("view");
-      } else {
-        url.searchParams.set("view", nextView);
-      }
-      window.history.replaceState(null, "", url.pathname + url.search);
-    }
-  }, []);
-
-  const handleHighlightRelationsInGraph = useCallback(
-    (relationIds: string[]) => {
-      setHighlightedRelationIds(relationIds);
-      switchWorkbenchView("graph");
-      toast.info(`已在关系图谱高亮本次 AI 引用的 ${relationIds.length} 条人物关系`);
-    },
-    [switchWorkbenchView, toast],
-  );
-
   const [book, setBook] = useState<BookItem | null>(null);
   const [tree, setTree] = useState<BookTreeResponse | null>(null);
-  const [activeId, setActiveId] = useState<string | null>(null);
   const [activeChapter, setActiveChapter] = useState<ChapterDetail | null>(null);
+  const activeId = activeChapter?.id ?? null;
   const [activeSection, setActiveSection] = useState<SectionDetail | null>(null);
 
-  const [draftTitle, setDraftTitle] = useState("");
-  const [draftContent, setDraftContent] = useState("");
-  const [draftStatus, setDraftStatus] = useState("DRAFT");
+  const [draft, setDraft] = useState<Draft>(emptyDraft);
+  const { title: draftTitle, content: draftContent, status: draftStatus } = draft;
+  const [saveState, setSaveState] = useState<SaveState>("idle");
+  const saveStateRef = useRef<SaveState>("idle");
+  const latestDraftRef = useRef(draft);
+  const editRevisionRef = useRef(0);
+  const activeUnitKeyRef = useRef<string | null>(null);
+  const serverUnitRef = useRef<{ chapter: ChapterDetail; section: SectionDetail | null } | null>(null);
+  const inFlightSaveRef = useRef<Promise<SaveResult> | null>(null);
+  const queuedSaveOptionsRef = useRef<SaveOptions | null>(null);
+  const loadSequenceRef = useRef(0);
 
-  const [saveState, setSaveState] = useState<
-    "idle" | "dirty" | "saving" | "saved" | "conflict" | "error"
-  >("idle");
+  const markSaveState = useCallback((state: SaveState) => {
+    saveStateRef.current = state;
+    setSaveState(state);
+  }, []);
+
+  const editDraft = useCallback((patch: Partial<Draft>) => {
+    latestDraftRef.current = { ...latestDraftRef.current, ...patch };
+    editRevisionRef.current += 1;
+    setDraft(latestDraftRef.current);
+    if (saveStateRef.current !== "conflict") markSaveState("dirty");
+  }, [markSaveState]);
+
+  const [saveError, setSaveError] = useState<string | null>(null);
   const [errorMsg, setErrorMsg] = useState<string | null>(null);
   const [vipLimitError, setVipLimitError] = useState<string | null>(null);
 
@@ -566,12 +568,20 @@ function BookWorkbenchContent() {
     originalText: string;
     proposedText: string;
     mode: "FULL" | "SELECTION";
-    selectionRange?: { start: number; end: number };
+    source: AiDraftSource;
+    generatedText: string;
+    selectionChanged: boolean;
   } | null>(null);
   const [anchorRefreshKey, setAnchorRefreshKey] = useState(0);
 
-  const [runningChapterIds, setRunningChapterIds] = useState<Record<string, boolean>>({});
+  const [runningUnits, setRunningUnits] = useState<Record<string, string>>({});
+  const runningChapterIds = useMemo(
+    () => Object.fromEntries(Object.values(runningUnits).map((chapterId) => [chapterId, true])),
+    [runningUnits],
+  );
   const autoSaveTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const treeRequestRef = useRef(0);
+  const versionsRequestRef = useRef(0);
   const treeRef = useRef<BookTreeResponse | null>(null);
 
   useEffect(() => {
@@ -615,59 +625,73 @@ function BookWorkbenchContent() {
   }, [activeSection, activeTreeChapter]);
 
   const refreshTree = useCallback(async (): Promise<BookTreeResponse | null> => {
+    const request = ++treeRequestRef.current;
     try {
       const next = await structureApi.getTree(bookId);
-      treeRef.current = next;
-      setTree(next);
+      if (request === treeRequestRef.current) {
+        treeRef.current = next;
+        setTree(next);
+      }
       return next;
     } catch {
       return null;
     }
   }, [bookId]);
 
+  const installUnit = useCallback((chapter: ChapterDetail | null, section: SectionDetail | null) => {
+    const unit = section ?? chapter;
+    const next = unit && chapter
+      ? { title: unit.title, content: unit.content, status: chapter.status }
+      : emptyDraft;
+    serverUnitRef.current = chapter ? { chapter, section } : null;
+    activeUnitKeyRef.current = section ? `${chapter?.id}:${section.id}` : chapter?.id ?? null;
+    latestDraftRef.current = next;
+    editRevisionRef.current = 0;
+    setActiveChapter(chapter);
+    setActiveSection(section);
+    setDraft(next);
+    setSelectionTask(null);
+    setInjectedInstruction(null);
+    setInjectedDirective(null);
+    setSelectedRange(null);
+    setSelectedExcerpt("");
+    setDiffModalState(null);
+    setPreviewVersion(null);
+    setErrorMsg(null);
+    setSaveError(null);
+    setVipLimitError(null);
+    markSaveState("idle");
+    syncActiveChapterLocation(bookId, chapter?.id ?? null);
+  }, [bookId, markSaveState]);
+
   const loadChapterDetail = useCallback(
     async (targetChapterId: string, preferredSectionId?: string | null, treeSnapshot?: BookTreeResponse | null) => {
-      setErrorMsg(null);
-      setVipLimitError(null);
+      const sequence = ++loadSequenceRef.current;
+      const initialRevision = editRevisionRef.current;
+      const sourceKey = activeUnitKeyRef.current;
       try {
-        const [detail, versionList] = await Promise.all([
+        const treeChap = flattenTreeChapters(treeSnapshot ?? treeRef.current).find((c) => c.id === targetChapterId);
+        const isMulti = treeChap && (treeChap.structureMode === "MULTI_SECTION" || treeChap.sections.length > 1);
+        const section = isMulti && treeChap.sections.length
+          ? treeChap.sections.find((s) => s.id === preferredSectionId) ?? treeChap.sections[0]
+          : null;
+        const [detail, versionList, secDetail] = await Promise.all([
           chaptersApi.get(bookId, targetChapterId),
           chaptersApi.listVersions(bookId, targetChapterId),
+          section ? structureApi.getSection(bookId, targetChapterId, section.id) : null,
         ]);
-        setActiveId(detail.id);
-        setActiveChapter(detail);
+        if (sequence !== loadSequenceRef.current || sourceKey !== activeUnitKeyRef.current ||
+            initialRevision !== editRevisionRef.current) return false;
+        installUnit(detail, secDetail);
         setVersions(versionList);
-        setPreviewVersion(null);
-        syncActiveChapterLocation(bookId, detail.id);
-
-        const targetTree = treeSnapshot ?? treeRef.current;
-        const treeChap = flattenTreeChapters(targetTree).find((c) => c.id === targetChapterId);
-        const isMulti =
-          treeChap &&
-          (treeChap.structureMode === "MULTI_SECTION" || treeChap.sections.length > 1);
-
-        if (isMulti && treeChap.sections.length > 0) {
-          const secId =
-            preferredSectionId && treeChap.sections.some((s) => s.id === preferredSectionId)
-              ? preferredSectionId
-              : treeChap.sections[0].id;
-          const secDetail = await structureApi.getSection(bookId, targetChapterId, secId);
-          setActiveSection(secDetail);
-          setDraftTitle(secDetail.title);
-          setDraftContent(secDetail.content);
-          setDraftStatus(detail.status);
-        } else {
-          setActiveSection(null);
-          setDraftTitle(detail.title);
-          setDraftContent(detail.content);
-          setDraftStatus(detail.status);
-        }
-        setSaveState("idle");
+        return true;
       } catch (err) {
-        setErrorMsg(err instanceof Error ? err.message : "加载章节失败");
+        if (sequence === loadSequenceRef.current) {
+          setErrorMsg(err instanceof Error ? err.message : "加载章节失败");
+        }
+        return false;
       }
-    },
-    [bookId],
+    }, [bookId, installUnit],
   );
 
   useEffect(() => {
@@ -689,20 +713,21 @@ function BookWorkbenchContent() {
         setTree(treeData);
         setErrorMsg(null);
 
-        const activeRunMap: Record<string, boolean> = {};
+        const activeRunMap: Record<string, string> = {};
         let chapterWithLiveRun: string | null = null;
         for (const r of bookRuns) {
           if (
             r.chapterId &&
             (r.status === "RUNNING" || r.status === "QUEUED" || r.status === "PAUSED")
           ) {
-            activeRunMap[r.chapterId] = true;
+            const unitKey = r.sectionId ? `${r.chapterId}:${r.sectionId}` : r.chapterId;
+            activeRunMap[unitKey] = r.chapterId;
             if (!chapterWithLiveRun) {
               chapterWithLiveRun = r.chapterId;
             }
           }
         }
-        setRunningChapterIds(activeRunMap);
+        setRunningUnits(activeRunMap);
 
         const allChapters = flattenTreeChapters(treeData);
         if (allChapters.length > 0) {
@@ -724,11 +749,8 @@ function BookWorkbenchContent() {
 
           await loadChapterDetail(targetChapterId, null, treeData);
         } else {
-          setActiveId(null);
-          setActiveChapter(null);
-          setActiveSection(null);
+          installUnit(null, null);
           setVersions([]);
-          syncActiveChapterLocation(bookId, null);
         }
       })
       .catch((err) => {
@@ -744,115 +766,148 @@ function BookWorkbenchContent() {
       });
     return () => {
       active = false;
+      loadSequenceRef.current += 1;
     };
-  }, [authLoading, user, router, bookId, loadChapterDetail]);
+  }, [authLoading, user, router, bookId, installUnit, loadChapterDetail]);
 
-  const saveCurrentUnit = useCallback(
-    async (options?: {
-      createSnapshot?: boolean;
-      changeSummary?: string;
-    }): Promise<"saved" | "conflict" | "failed"> => {
-      if (!activeChapter) return "saved";
-      if (autoSaveTimerRef.current) {
-        clearTimeout(autoSaveTimerRef.current);
-        autoSaveTimerRef.current = null;
-      }
-      setSaveState("saving");
-      setErrorMsg(null);
-      setVipLimitError(null);
+  const saveCurrentUnit = useCallback((options?: SaveOptions): Promise<SaveResult> => {
+    if (autoSaveTimerRef.current) {
+      clearTimeout(autoSaveTimerRef.current);
+      autoSaveTimerRef.current = null;
+    }
+    if (saveStateRef.current === "conflict") return Promise.resolve("conflict");
+    if (inFlightSaveRef.current) {
+      if (options?.createSnapshot) queuedSaveOptionsRef.current = options;
+      return inFlightSaveRef.current;
+    }
+    const unit = serverUnitRef.current;
+    if (!unit || (!options?.createSnapshot && ["idle", "saved"].includes(saveStateRef.current))) {
+      return Promise.resolve("saved");
+    }
+    const key = activeUnitKeyRef.current;
+
+    const drain = async (): Promise<SaveResult> => {
+      let pending = options;
       try {
-        if (isMultiSectionEditing && activeSection) {
-          const updatedSec = await structureApi.updateSection(
-            bookId,
-            activeChapter.id,
-            activeSection.id,
-            {
-              title: draftTitle.trim() || activeSection.title,
-              content: draftContent,
-              version: activeSection.version,
-              createSnapshot: options?.createSnapshot ?? false,
-              changeSummary: options?.changeSummary,
-            },
-          );
-          setActiveSection(updatedSec);
-          setDraftTitle(updatedSec.title);
-          setDraftContent(updatedSec.content);
-          await refreshTree();
-          setSaveState("saved");
+        for (;;) {
+          const sentRev = editRevisionRef.current;
+          const values = latestDraftRef.current;
+          const { chapter, section } = unit;
+          const payload = {
+            title: values.title.trim() || (section ?? chapter).title,
+            content: values.content,
+            version: (section ?? chapter).version,
+            ...pending,
+          };
+          markSaveState("saving");
+          setSaveError(null);
+          setVipLimitError(null);
+          if (section) {
+            unit.section = await structureApi.updateSection(bookId, chapter.id, section.id, payload);
+          } else {
+            unit.chapter = await chaptersApi.update(bookId, chapter.id, { ...payload, status: values.status });
+          }
+          if (serverUnitRef.current === unit) {
+            if (section) setActiveSection(unit.section);
+            else setActiveChapter(unit.chapter);
+          }
+          // Refresh secondary views without holding up the next manuscript PUT.
+          const savedSection = unit.section;
+          void refreshTree().then((tree) => {
+            if (!savedSection || serverUnitRef.current !== unit || unit.section !== savedSection) return;
+            const summary = flattenTreeChapters(tree).find((item) => item.id === chapter.id);
+            if (summary) {
+              unit.chapter = { ...chapter, version: summary.version, wordCount: summary.wordCount, title: summary.title };
+              setActiveChapter(unit.chapter);
+            }
+          });
+          if (activeUnitKeyRef.current !== key || serverUnitRef.current !== unit) return "saved";
+          if (pending?.createSnapshot && !section) {
+            setSnapshotSummary("");
+            toast.success("已保存当前正文为历史快照");
+            const request = ++versionsRequestRef.current;
+            void chaptersApi.listVersions(bookId, chapter.id).then((list) => {
+              if (serverUnitRef.current === unit && request === versionsRequestRef.current) setVersions(list);
+            }).catch(() => toast.warning("历史快照已保存，版本列表刷新失败"));
+          }
           setVisualRefreshSignal((n) => n + 1);
-          return "saved";
+          pending = queuedSaveOptionsRef.current ?? undefined;
+          queuedSaveOptionsRef.current = null;
+          if (editRevisionRef.current === sentRev) {
+            const updated = unit.section ?? unit.chapter;
+            latestDraftRef.current = { title: updated.title, content: updated.content, status: unit.chapter.status };
+            setDraft(latestDraftRef.current);
+            if (!pending) {
+              markSaveState("saved");
+              return "saved";
+            }
+          }
+          markSaveState("dirty");
         }
-
-        const updated = await chaptersApi.update(bookId, activeChapter.id, {
-          title: draftTitle.trim() || activeChapter.title,
-          content: draftContent,
-          status: draftStatus,
-          version: activeChapter.version,
-          createSnapshot: options?.createSnapshot ?? false,
-          changeSummary: options?.changeSummary,
-        });
-        setActiveChapter(updated);
-        setDraftTitle(updated.title);
-        setDraftContent(updated.content);
-        setDraftStatus(updated.status);
-        await refreshTree();
-        if (options?.createSnapshot) {
-          const versionList = await chaptersApi.listVersions(bookId, updated.id);
-          setVersions(versionList);
-          setSnapshotSummary("");
-          toast.success("已保存当前正文为历史快照");
-        }
-        setSaveState("saved");
-        setVisualRefreshSignal((n) => n + 1);
-        return "saved";
       } catch (err) {
+        if (serverUnitRef.current !== unit) return "failed";
         if (err instanceof ApiClientError && err.code === "VIP_QUOTA_EXCEEDED") {
-          setSaveState("error");
-          setVipLimitError(
-            formatWebError(err, "本节已达字数上限，升级会员或拆分小节后可继续保存"),
-          );
-          return "failed";
-        } else if (
-          err instanceof ApiClientError &&
-          (err.status === 409 || err.code === "VERSION_CONFLICT")
-        ) {
-          setSaveState("conflict");
-          setErrorMsg("当前章节已在别处更新，载入最新版将替换当前未保存草稿。");
+          setVipLimitError(formatWebError(err, "本节已达字数上限，升级会员或拆分小节后可继续保存"));
+        } else if (err instanceof ApiClientError && (err.status === 409 || err.code === "VERSION_CONFLICT")) {
+          markSaveState("conflict");
+          setSaveError("当前章节已在别处更新，载入最新版将替换当前未保存草稿。");
           return "conflict";
         } else {
-          setSaveState("error");
-          setErrorMsg(formatWebError(err, "保存失败，请稍后重试", { action: "save" }));
-          return "failed";
+          setSaveError(formatWebError(err, "保存失败，请稍后重试", { action: "save" }));
         }
+        markSaveState("error");
+        return "failed";
+      } finally {
+        queuedSaveOptionsRef.current = null;
+        inFlightSaveRef.current = null;
       }
+    };
+    inFlightSaveRef.current = Promise.resolve().then(drain);
+    return inFlightSaveRef.current;
+  }, [bookId, markSaveState, refreshTree, toast]);
+
+  const ensureSavedBeforeNavigate = useCallback(async () => {
+    while (inFlightSaveRef.current || saveStateRef.current === "dirty") {
+      if (await saveCurrentUnit() !== "saved") return false;
+    }
+    return saveStateRef.current !== "conflict" && saveStateRef.current !== "error";
+  }, [saveCurrentUnit]);
+
+  const navigateToUnit = useCallback(async (
+    chapterId: string, sectionId?: string | null, treeSnapshot?: BookTreeResponse | null,
+  ) => {
+    if (!(await ensureSavedBeforeNavigate())) return false;
+    return loadChapterDetail(chapterId, sectionId, treeSnapshot);
+  }, [ensureSavedBeforeNavigate, loadChapterDetail]);
+
+  const switchWorkbenchView = useCallback(async (nextView: WorkbenchView) => {
+    if (!(await ensureSavedBeforeNavigate())) return false;
+    setActiveView(nextView);
+    if (typeof window !== "undefined") {
+      const url = new URL(window.location.href);
+      if (nextView === "editor") {
+        url.searchParams.delete("view");
+      } else {
+        url.searchParams.set("view", nextView);
+      }
+      window.history.replaceState(null, "", url.pathname + url.search);
+    }
+    return true;
+  }, [ensureSavedBeforeNavigate]);
+
+  const handleHighlightRelationsInGraph = useCallback(
+    async (relationIds: string[]) => {
+      if (!(await switchWorkbenchView("graph"))) return;
+      setHighlightedRelationIds(relationIds);
+      toast.info(`已在关系图谱高亮本次 AI 引用的 ${relationIds.length} 条人物关系`);
     },
-    [
-      activeChapter,
-      activeSection,
-      isMultiSectionEditing,
-      bookId,
-      draftTitle,
-      draftContent,
-      draftStatus,
-      refreshTree,
-      toast,
-    ],
+    [switchWorkbenchView, toast],
   );
 
   const handleJumpFromVisual = useCallback(
     async (targetChapterId: string, targetSectionId?: string | null) => {
-      if (activeChapter && saveState === "dirty") {
-        const res = await saveCurrentUnit();
-        if (res !== "saved") {
-          toast.error("当前章节尚未保存成功，请先处理保存或版本冲突后再跳转");
-          switchWorkbenchView("editor");
-          return;
-        }
-      }
-      await loadChapterDetail(targetChapterId, targetSectionId ?? null);
-      switchWorkbenchView("editor");
-    },
-    [activeChapter, saveState, saveCurrentUnit, loadChapterDetail, switchWorkbenchView, toast],
+      if (await navigateToUnit(targetChapterId, targetSectionId)) await switchWorkbenchView("editor");
+    }, [navigateToUnit, switchWorkbenchView],
   );
 
   const handleSendDirectiveFromVisual = useCallback(
@@ -867,22 +922,14 @@ function BookWorkbenchContent() {
   const handleSendPromptFromVisual = useCallback(
     async (promptText: string, targetChapterId?: string | null) => {
       if (targetChapterId && targetChapterId !== activeId) {
-        if (activeChapter && saveState === "dirty") {
-          const res = await saveCurrentUnit();
-          if (res !== "saved") {
-            toast.error("当前章节保存失败，已留在正文视图");
-            switchWorkbenchView("editor");
-            return;
-          }
-        }
-        await loadChapterDetail(targetChapterId);
+        if (!(await navigateToUnit(targetChapterId))) return;
       }
+      if (!(await switchWorkbenchView("editor"))) return;
       setInjectedInstruction({ nonce: Date.now(), text: promptText });
       setRightTab("ai");
       setRightPanelOpen(true);
-      switchWorkbenchView("editor");
     },
-    [activeId, activeChapter, saveState, saveCurrentUnit, loadChapterDetail, switchWorkbenchView, toast, setRightPanelOpen],
+    [activeId, navigateToUnit, switchWorkbenchView, setRightPanelOpen],
   );
 
   // Debounced auto-save after 2.5s idle when dirty
@@ -891,14 +938,24 @@ function BookWorkbenchContent() {
       return;
     }
     autoSaveTimerRef.current = setTimeout(() => {
-      void saveCurrentUnit();
+      if (saveStateRef.current === "dirty") void saveCurrentUnit();
     }, 2500);
     return () => {
       if (autoSaveTimerRef.current) {
         clearTimeout(autoSaveTimerRef.current);
       }
     };
-  }, [saveState, activeChapter, saveCurrentUnit]);
+  }, [draft, saveState, activeChapter, saveCurrentUnit]);
+
+  useEffect(() => {
+    function protectDraft(event: BeforeUnloadEvent) {
+      if (saveStateRef.current === "idle" || saveStateRef.current === "saved") return;
+      event.preventDefault();
+      event.returnValue = true;
+    }
+    window.addEventListener("beforeunload", protectDraft);
+    return () => window.removeEventListener("beforeunload", protectDraft);
+  }, []);
 
   // Global Workbench Shortcuts: Ctrl/Cmd+S save, Alt+1/2/3 view switch, Ctrl/Cmd+\ left pane, Ctrl/Cmd+. right pane
   useEffect(() => {
@@ -950,16 +1007,19 @@ function BookWorkbenchContent() {
   ]);
 
   const handleRunStateChange = useCallback(
-    (targetChapterId: string | null, state: StreamConnectionState) => {
-      if (!targetChapterId) return;
+    (targetChapterId: string | null, unitKey: string | null, state: StreamConnectionState) => {
+      if (!targetChapterId || !unitKey) return;
       const isLive =
         state === "connecting" ||
         state === "streaming" ||
         state === "reconnecting" ||
         state === "paused";
-      setRunningChapterIds((prev) => {
-        if (Boolean(prev[targetChapterId]) === isLive) return prev;
-        return { ...prev, [targetChapterId]: isLive };
+      setRunningUnits((prev) => {
+        if (Boolean(prev[unitKey]) === isLive) return prev;
+        const next = { ...prev };
+        if (isLive) next[unitKey] = targetChapterId;
+        else delete next[unitKey];
+        return next;
       });
     },
     [],
@@ -968,19 +1028,17 @@ function BookWorkbenchContent() {
   async function handleCreateChapter(e: FormEvent) {
     e.preventDefault();
     if (!newChapterTitle.trim()) return;
+    if (!(await ensureSavedBeforeNavigate())) return;
     setCreatingChapter(true);
     setErrorMsg(null);
     try {
-      if (activeChapter && saveState === "dirty") {
-        await saveCurrentUnit();
-      }
       const created = await chaptersApi.create(bookId, {
         title: newChapterTitle.trim(),
         content: "",
       });
       setNewChapterTitle("");
       const latestTree = await refreshTree();
-      await loadChapterDetail(created.id, null, latestTree);
+      await navigateToUnit(created.id, null, latestTree);
     } catch (err) {
       setErrorMsg(err instanceof Error ? err.message : "新建章节失败");
     } finally {
@@ -990,39 +1048,32 @@ function BookWorkbenchContent() {
 
   async function handleSelectChapter(ch: ChapterTreeItem) {
     if (ch.id === activeId && !activeSection) return;
-    if (activeChapter && saveState === "dirty") {
-      await saveCurrentUnit();
-    }
-    await loadChapterDetail(ch.id);
+    await navigateToUnit(ch.id);
   }
 
   async function handleSelectSection(ch: ChapterTreeItem, sec: SectionSummaryItem) {
     if (ch.id === activeId && activeSection?.id === sec.id) return;
-    if (activeChapter && saveState === "dirty") {
-      await saveCurrentUnit();
-    }
-    await loadChapterDetail(ch.id, sec.id);
+    await navigateToUnit(ch.id, sec.id);
   }
 
   async function handleDeleteChapter(ch: ChapterTreeItem) {
+    if (!(await ensureSavedBeforeNavigate())) return;
     const result = await confirm({
       title: `删除「第 ${ch.chapterNo} 章 ${ch.title}」`,
       description: "该章节及其历史快照将被永久删除且无法恢复，确认继续？",
       confirmLabel: "确认删除",
       variant: "destructive",
       onConfirm: async () => {
+        if (!(await ensureSavedBeforeNavigate())) throw new Error("请先处理当前稿件的保存问题");
         await chaptersApi.remove(bookId, ch.id);
         const latestTree = await refreshTree();
         const remaining = flattenTreeChapters(latestTree);
-        if (activeId === ch.id) {
+        if (serverUnitRef.current?.chapter.id === ch.id) {
           if (remaining.length > 0) {
-            await loadChapterDetail(remaining[0].id, null, latestTree);
+            await navigateToUnit(remaining[0].id, null, latestTree);
           } else {
-            setActiveId(null);
-            setActiveChapter(null);
-            setActiveSection(null);
+            installUnit(null, null);
             setVersions([]);
-            syncActiveChapterLocation(bookId, null);
           }
         }
       },
@@ -1033,6 +1084,7 @@ function BookWorkbenchContent() {
   }
 
   async function handleCreateSection(ch: ChapterTreeItem) {
+    if (!(await ensureSavedBeforeNavigate())) return;
     const suggested = `第 ${ch.sections.length + 1} 节`;
     const title = await prompt({
       title: "新增小节",
@@ -1041,19 +1093,16 @@ function BookWorkbenchContent() {
       defaultValue: suggested,
       submitLabel: "创建小节",
     });
-    if (title === null) return;
+    if (title === null || !(await ensureSavedBeforeNavigate())) return;
     setErrorMsg(null);
     try {
-      if (activeChapter && saveState === "dirty") {
-        await saveCurrentUnit();
-      }
       const finalTitle = title.trim() || suggested;
       const created = await structureApi.createSection(bookId, ch.id, {
         title: finalTitle,
         content: "",
       });
       const latestTree = await refreshTree();
-      await loadChapterDetail(ch.id, created.id, latestTree);
+      await navigateToUnit(ch.id, created.id, latestTree);
       toast.success(`已新增小节「${finalTitle}」`);
     } catch (err) {
       const msg = err instanceof Error ? err.message : "新增小节失败";
@@ -1063,16 +1112,19 @@ function BookWorkbenchContent() {
   }
 
   async function handleDeleteSection(ch: ChapterTreeItem, sec: SectionSummaryItem) {
+    if (!(await ensureSavedBeforeNavigate())) return;
     const result = await confirm({
       title: `删除小节「§${sec.sectionNo} ${sec.title}」`,
       description: "该小节的正文内容将被删除且无法恢复，确认继续？",
       confirmLabel: "确认删除",
       variant: "destructive",
       onConfirm: async () => {
+        if (!(await ensureSavedBeforeNavigate())) throw new Error("请先处理当前稿件的保存问题");
         await structureApi.deleteSection(bookId, ch.id, sec.id);
         const latestTree = await refreshTree();
-        if (activeSection?.id === sec.id) {
-          await loadChapterDetail(ch.id, null, latestTree);
+        const unit = serverUnitRef.current;
+        if (unit?.chapter.id === ch.id) {
+          await navigateToUnit(ch.id, unit.section?.id, latestTree);
         }
       },
     });
@@ -1082,6 +1134,7 @@ function BookWorkbenchContent() {
   }
 
   async function handleOpenFullPreview(ch: ChapterTreeItem) {
+    if (!(await ensureSavedBeforeNavigate())) return;
     setErrorMsg(null);
     try {
       const preview = await structureApi.getFullPreview(bookId, ch.id);
@@ -1092,6 +1145,7 @@ function BookWorkbenchContent() {
   }
 
   async function handleCreateVolume(payload: { title: string; arcGoal: string; realmScope: string }) {
+    if (!(await ensureSavedBeforeNavigate())) return;
     setErrorMsg(null);
     try {
       await structureApi.createVolume(bookId, payload);
@@ -1105,6 +1159,7 @@ function BookWorkbenchContent() {
     volumeId: string,
     payload: { title: string; arcGoal: string; realmScope: string },
   ) {
+    if (!(await ensureSavedBeforeNavigate())) return;
     setErrorMsg(null);
     try {
       await structureApi.updateVolume(bookId, volumeId, payload);
@@ -1126,33 +1181,61 @@ function BookWorkbenchContent() {
   async function handleRollback(ver: ChapterVersion) {
     if (!activeChapter) return;
     const chapterId = activeChapter.id;
-    const chapterVersion = activeChapter.version;
+    if (!(await ensureSavedBeforeNavigate())) return;
     const result = await confirm({
       title: `回滚到 v${ver.versionNo}`,
       description: `确认将当前章节回滚到 v${ver.versionNo}（${ver.changeSummary ?? "历史快照"}）？系统会自动保留一条回滚快照记录。`,
       confirmLabel: "确认回滚",
       variant: "default",
       onConfirm: async () => {
+        if (!(await ensureSavedBeforeNavigate())) throw new Error("请先处理当前稿件的保存问题");
+        const unit = serverUnitRef.current;
+        if (unit?.chapter.id !== chapterId || unit.section) throw new Error("当前章节已切换");
+        const revision = editRevisionRef.current;
         const updated = await chaptersApi.rollback(
           bookId,
           chapterId,
           ver.id,
-          chapterVersion,
+          unit.chapter.version,
         );
-        setActiveChapter(updated);
-        setActiveSection(null);
-        setDraftTitle(updated.title);
-        setDraftContent(updated.content);
-        setDraftStatus(updated.status);
-        setSaveState("saved");
-        setPreviewVersion(null);
-        const versionList = await chaptersApi.listVersions(bookId, updated.id);
-        setVersions(versionList);
+        if (serverUnitRef.current === unit) {
+          if (revision === editRevisionRef.current) {
+            installUnit(updated, null);
+            markSaveState("saved");
+          } else {
+            unit.chapter = updated;
+            setActiveChapter(updated);
+          }
+          const versionList = await chaptersApi.listVersions(bookId, updated.id);
+          if (activeUnitKeyRef.current === chapterId) setVersions(versionList);
+        }
         await refreshTree();
       },
     });
     if (result === "succeeded") {
       toast.success(`已回滚至历史版本 v${ver.versionNo}`);
+    }
+  }
+
+  function canAdopt(source: AiDraftSource) {
+    const unit = serverUnitRef.current;
+    if (unit && unit.chapter.id === source.chapterId && (unit.section?.id ?? null) === source.sectionId) {
+      return true;
+    }
+    toast.warning("当前已切换至其他章节或小节，请切回原小节再采纳");
+    return false;
+  }
+
+  function reviewAiDraft(text: string, source: AiDraftSource) {
+    if (!canAdopt(source)) return;
+    const content = latestDraftRef.current.content;
+    const task = source.selectionTask;
+    if (task && content.slice(task.start, task.end) === task.text) {
+      setDiffModalState({ source, generatedText: text, mode: "SELECTION", originalText: task.text, proposedText: text, selectionChanged: false });
+    } else {
+      // Show the surrounding manuscript too when the original offsets may have moved.
+      const proposedText = task ? content.slice(0, task.start) + text + content.slice(task.end) : text;
+      setDiffModalState({ source, generatedText: text, mode: "FULL", originalText: content, proposedText, selectionChanged: Boolean(task) });
     }
   }
 
@@ -1191,6 +1274,10 @@ function BookWorkbenchContent() {
           </Button>
           <Link
             href="/books"
+            onNavigate={(event) => {
+              event.preventDefault();
+              void ensureSavedBeforeNavigate().then((saved) => { if (saved) router.push("/books"); });
+            }}
             className="text-xs font-medium text-muted-foreground transition-colors hover:text-foreground"
           >
             ← 书架
@@ -1249,8 +1336,7 @@ function BookWorkbenchContent() {
                     options={CHAPTER_STATUS_OPTIONS}
                     onValueChange={(next) => {
                       if (!next) return;
-                      setDraftStatus(next);
-                      setSaveState("dirty");
+                      editDraft({ status: next });
                     }}
                     className="w-22 [&_button]:h-7 [&_button]:border-transparent [&_button]:bg-muted [&_button]:px-2.5 [&_button]:hover:bg-muted/80"
                   />
@@ -1274,7 +1360,7 @@ function BookWorkbenchContent() {
                           variant="ghost"
                           aria-label="同步前后文"
                           className="h-7 w-7 px-0"
-                          onClick={() => setRippleOpen(true)}
+                          onClick={async () => { if (await ensureSavedBeforeNavigate()) setRippleOpen(true); }}
                         />
                       }
                     >
@@ -1292,7 +1378,7 @@ function BookWorkbenchContent() {
                           variant="ghost"
                           aria-label={`历史版本 (${versions.length})`}
                           className="relative h-7 px-2"
-                          onClick={() => setVersionsOpen(true)}
+                          onClick={async () => { if (await ensureSavedBeforeNavigate()) setVersionsOpen(true); }}
                         />
                       }
                     >
@@ -1580,6 +1666,50 @@ function BookWorkbenchContent() {
             activeView !== "editor" || isCompact ? "bg-background" : "bg-surface-subtle/55"
           }`}
         >
+          {vipLimitError && (
+            <Alert
+              status="vip"
+              announce="assertive"
+              className="rounded-none border-x-0 border-t-0"
+              action={
+                <Link href="/vip" target="_blank" rel="noopener noreferrer" className={buttonVariants({ size: "xs" })}>
+                  升级解锁更大单节字数 →
+                </Link>
+              }
+            >
+              {vipLimitError}
+            </Alert>
+          )}
+
+          {(saveError || errorMsg) && (
+            <Alert
+              status="danger"
+              announce="assertive"
+              className="rounded-none border-x-0 border-t-0"
+              action={
+                saveState === "conflict" && activeChapter ? (
+                  <Button
+                    size="xs"
+                    variant="outline"
+                    onClick={() => void loadChapterDetail(activeChapter.id, activeSection?.id)}
+                  >
+                    载入最新版
+                  </Button>
+                ) : saveState === "error" && activeChapter ? (
+                  <Button
+                    size="xs"
+                    variant="outline"
+                    onClick={() => void saveCurrentUnit()}
+                  >
+                    重试保存
+                  </Button>
+                ) : undefined
+              }
+            >
+              {saveError || errorMsg}
+            </Alert>
+          )}
+
           {activeView === "graph" ? (
             <CharacterRelationGraph
               bookId={bookId}
@@ -1617,53 +1747,7 @@ function BookWorkbenchContent() {
               onSendToDirector={handleSendDirectiveFromVisual}
               onSendPromptToAi={(text, chId) => void handleSendPromptFromVisual(text, chId)}
             />
-          ) : (
-            <>
-          {vipLimitError && (
-            <Alert
-              status="vip"
-              announce="assertive"
-              className="rounded-none border-x-0 border-t-0"
-              action={
-                <Link href="/vip" className={buttonVariants({ size: "xs" })}>
-                  升级解锁更大单节字数 →
-                </Link>
-              }
-            >
-              {vipLimitError}
-            </Alert>
-          )}
-
-          {errorMsg && (
-            <Alert
-              status="danger"
-              announce="assertive"
-              className="rounded-none border-x-0 border-t-0"
-              action={
-                saveState === "conflict" && activeChapter ? (
-                  <Button
-                    size="xs"
-                    variant="outline"
-                    onClick={() => void loadChapterDetail(activeChapter.id, activeSection?.id)}
-                  >
-                    载入最新版
-                  </Button>
-                ) : saveState === "error" && activeChapter ? (
-                  <Button
-                    size="xs"
-                    variant="outline"
-                    onClick={() => void saveCurrentUnit()}
-                  >
-                    重试保存
-                  </Button>
-                ) : undefined
-              }
-            >
-              {errorMsg}
-            </Alert>
-          )}
-
-          {activeChapter ? (
+          ) : activeChapter ? (
             <>
               <div
                 onClick={(e) => {
@@ -1703,8 +1787,7 @@ function BookWorkbenchContent() {
                       <input
                         value={draftTitle}
                         onChange={(e) => {
-                          setDraftTitle(e.target.value);
-                          if (saveState !== "conflict") setSaveState("dirty");
+                          editDraft({ title: e.target.value });
                         }}
                         placeholder={isMultiSectionEditing ? "请输入小节标题" : "请输入章节标题"}
                         className="min-w-0 flex-1 bg-transparent font-editor text-lg font-bold tracking-tight text-foreground placeholder:text-muted-foreground/50 outline-none"
@@ -1720,8 +1803,7 @@ function BookWorkbenchContent() {
                       <input
                         value={draftTitle}
                         onChange={(e) => {
-                          setDraftTitle(e.target.value);
-                          if (saveState !== "conflict") setSaveState("dirty");
+                          editDraft({ title: e.target.value });
                         }}
                         placeholder={isMultiSectionEditing ? "请输入小节标题" : "请输入章节标题"}
                         className={`w-full bg-transparent font-editor font-bold tracking-tight text-foreground placeholder:text-muted-foreground/50 outline-none ${
@@ -1822,8 +1904,8 @@ function BookWorkbenchContent() {
                       const el = e.currentTarget;
                       const start = el.selectionStart;
                       const end = el.selectionEnd;
-                      const chunk = el.value.slice(start, end).trim();
-                      if (chunk.length >= 10) {
+                      const chunk = el.value.slice(start, end);
+                      if (chunk.trim().length >= 10) {
                         setSelectedExcerpt(chunk);
                         setSelectedRange({ start, end });
                       } else {
@@ -1832,8 +1914,7 @@ function BookWorkbenchContent() {
                       }
                     }}
                     onChange={(e) => {
-                      setDraftContent(e.target.value);
-                      if (saveState !== "conflict") setSaveState("dirty");
+                      editDraft({ content: e.target.value });
                     }}
                     placeholder={
                       isMultiSectionEditing
@@ -1918,8 +1999,6 @@ function BookWorkbenchContent() {
               <p>选择章节开始写作</p>
             </div>
           )}
-            </>
-          )}
         </section>
 
         {/* Right Pane Resize Handle */}
@@ -1996,9 +2075,11 @@ function BookWorkbenchContent() {
 
           <div className={rightTab === "ai" ? "flex min-h-0 flex-1 flex-col" : "hidden"}>
             <AiCopilotPanel
+              key={`${bookId}:${activeId}:${activeSection?.id ?? ""}`}
               bookId={bookId}
               chapterId={activeId}
-              sectionId={effectiveSectionId}
+              sectionId={activeSection?.id ?? null}
+              directorSectionId={effectiveSectionId}
               chapterNo={activeChapter?.chapterNo ?? null}
               chapterContent={draftContent}
               compact={isCompact}
@@ -2009,17 +2090,17 @@ function BookWorkbenchContent() {
               onHighlightRelationsInGraph={handleHighlightRelationsInGraph}
               injectedDirective={injectedDirective}
               injectedInstruction={injectedInstruction}
-              onReviewDiff={(payload) => setDiffModalState(payload)}
+              onReviewDiff={reviewAiDraft}
               onRunStateChange={handleRunStateChange}
-              onAppendText={(text) => {
-                setDraftContent((prev) =>
-                  prev.trim() ? `${prev.replace(/\s+$/, "")}\n\n${text}` : text,
-                );
-                if (saveState !== "conflict") setSaveState("dirty");
+              onAppendText={(text, source) => {
+                if (!canAdopt(source)) return;
+                const content = latestDraftRef.current.content.trimEnd();
+                editDraft({ content: content ? `${content}\n\n${text}` : text });
               }}
-              onReplaceText={(text) => {
-                setDraftContent(text);
-                if (saveState !== "conflict") setSaveState("dirty");
+              onReplaceText={(text, source) => {
+                if (!canAdopt(source)) return;
+                if (source.selectionTask) reviewAiDraft(text, source);
+                else editDraft({ content: text });
               }}
             />
           </div>
@@ -2038,11 +2119,12 @@ function BookWorkbenchContent() {
 
       {diffModalState && (
         <AiDiffReviewModal
+          key={diffModalState.originalText}
           open={Boolean(diffModalState)}
           title={
             diffModalState.mode === "SELECTION"
               ? "审阅选段修改"
-              : "审阅当前正文修改"
+              : diffModalState.selectionChanged ? "原选段已变动，请核对全文差异" : "审阅当前正文修改"
           }
           applyTargetLabel={
             diffModalState.mode === "SELECTION" ? "应用到选段" : "应用到正文"
@@ -2051,18 +2133,27 @@ function BookWorkbenchContent() {
           proposedText={diffModalState.proposedText}
           onClose={() => setDiffModalState(null)}
           onApply={(mergedText) => {
-            if (diffModalState.mode === "SELECTION" && diffModalState.selectionRange) {
-              const { start, end } = diffModalState.selectionRange;
-              setDraftContent(
-                (prev) => prev.slice(0, start) + mergedText + prev.slice(end),
-              );
-              setSelectionTask(null);
-              setSelectedExcerpt("");
-              setSelectedRange(null);
+            const { source, originalText, mode } = diffModalState;
+            if (!canAdopt(source)) return;
+            const content = latestDraftRef.current.content;
+            const task = source.selectionTask;
+            if (mode === "SELECTION" && task) {
+              if (content.slice(task.start, task.end) !== task.text) {
+                reviewAiDraft(diffModalState.generatedText, source);
+                return;
+              }
+              editDraft({ content: content.slice(0, task.start) + mergedText + content.slice(task.end) });
             } else {
-              setDraftContent(mergedText);
+              if (content !== originalText) {
+                reviewAiDraft(diffModalState.generatedText, source);
+                return;
+              }
+              editDraft({ content: mergedText });
             }
-            if (saveState !== "conflict") setSaveState("dirty");
+            setSelectionTask(null);
+            setSelectedExcerpt("");
+            setSelectedRange(null);
+            setDiffModalState(null);
           }}
         />
       )}
@@ -2105,8 +2196,10 @@ function BookWorkbenchContent() {
           onAppliedSections={(appliedIds) => {
             void refreshTree();
             bumpCrossPanelRefresh();
-            if (effectiveSectionId && appliedIds.includes(effectiveSectionId)) {
-              void loadChapterDetail(activeChapter.id, activeSection?.id);
+            const unit = serverUnitRef.current;
+            if (unit?.chapter.id === activeChapter.id && unit.section?.id === activeSection?.id &&
+                effectiveSectionId && appliedIds.includes(effectiveSectionId)) {
+              void navigateToUnit(activeChapter.id, activeSection?.id);
             }
           }}
         />

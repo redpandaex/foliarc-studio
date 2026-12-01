@@ -245,6 +245,7 @@ export interface AgentRunItem {
   id: string;
   bookId: string;
   chapterId: string | null;
+  sectionId?: string | null;
   mode: RunMode;
   action: RunAction;
   modelAlias: string;
@@ -1083,11 +1084,12 @@ export const runsApi = {
   listCheckpoints(runId: string): Promise<AgentCheckpointItem[]> {
     return request<AgentCheckpointItem[]>(`/api/v1/runs/${runId}/checkpoints`);
   },
-  list(bookId: string, chapterId?: string): Promise<AgentRunItem[]> {
+  list(bookId: string, chapterId?: string, sectionId?: string | null): Promise<AgentRunItem[]> {
     const query = new URLSearchParams({ bookId });
     if (chapterId) {
       query.set("chapterId", chapterId);
     }
+    if (sectionId) query.set("sectionId", sectionId);
     return request<AgentRunItem[]>(`/api/v1/runs?${query.toString()}`);
   },
   pause(runId: string): Promise<AgentRunItem> {

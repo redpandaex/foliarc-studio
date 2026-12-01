@@ -10,6 +10,7 @@ import httpx
 
 from foliarc_agent.agent.genre_profiles import GenreProfileRegistry
 from foliarc_agent.config import Settings
+from foliarc_agent.streaming.llm_client import build_chat_completion_payload
 
 logger = logging.getLogger(__name__)
 
@@ -223,8 +224,14 @@ class ChapterDistiller:
                         "usedMapReduce": used_map_reduce,
                         "segmentCount": len(split_logical_segments(text)) if used_map_reduce else 1,
                         "sourceChars": len(text),
+                        "extractionMode": "llm",
                     }
                     return parsed
+                logger.warning(
+                    "Unified section distillation returned unparseable JSON for ch=%s sec=%s; falling back to rule extraction",
+                    chapter_no,
+                    section_no,
+                )
             except (httpx.HTTPError, KeyError, ValueError, json.JSONDecodeError) as exc:
                 logger.warning("Unified section distillation failed, falling back deterministically: %s", exc)
 
@@ -393,25 +400,26 @@ class ChapterDistiller:
         json_mode: bool = False,
     ) -> str:
         url = f"{self._settings.llm_base_url.rstrip('/')}/chat/completions"
-        payload: dict[str, Any] = {
-            "model": self._settings.llm_model_fast_router,
-            "messages": [
+        payload = build_chat_completion_payload(
+            self._settings,
+            model_alias="fast-router",
+            messages=[
                 {"role": "system", "content": system_prompt},
                 {"role": "user", "content": user_prompt},
             ],
-            "temperature": 0.2,
-            "max_tokens": max_tokens,
-        }
-        if json_mode:
-            payload["response_format"] = {"type": "json_object"}
-        async with httpx.AsyncClient(timeout=httpx.Timeout(60.0, connect=10.0)) as client:
+            temperature=0.2,
+            max_tokens=max_tokens,
+            stream=False,
+            response_format={"type": "json_object"} if json_mode else None,
+        )
+        async with httpx.AsyncClient(timeout=httpx.Timeout(90.0, connect=10.0)) as client:
             resp = await client.post(
                 url,
                 headers={"Authorization": f"Bearer {self._settings.llm_api_key}"},
                 json=payload,
             )
             resp.raise_for_status()
-            return str(resp.json()["choices"][0]["message"]["content"]).strip()
+            return str(resp.json()["choices"][0]["message"].get("content") or "").strip()
 
     @staticmethod
     def _build_distill_user_prompt(
@@ -573,5 +581,6 @@ class ChapterDistiller:
                 "usedMapReduce": used_map_reduce,
                 "segmentCount": len(segments),
                 "sourceChars": len(content),
+                "extractionMode": "rule_fallback",
             },
         }

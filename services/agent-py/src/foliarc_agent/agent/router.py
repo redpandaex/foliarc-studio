@@ -16,6 +16,7 @@ from foliarc_agent.streaming.llm_client import (
     LlmStreamChunk,
     LlmUpstreamError,
     OpenAICompatibleStreamClient,
+    build_chat_completion_payload,
 )
 
 RouteIntent = Literal[
@@ -280,24 +281,28 @@ class IntentAndModelRouter:
             f"请将以下小说写作指令分类为唯一一个标签：{', '.join(valid)}。"
             '仅返回 JSON：{"intent":"..."}'
         )
+        payload = build_chat_completion_payload(
+            self._settings,
+            model_alias="fast-router",
+            messages=[
+                {"role": "system", "content": prompt},
+                {"role": "user", "content": instruction[:500]},
+            ],
+            temperature=0.0,
+            max_tokens=128,
+            stream=False,
+            response_format={"type": "json_object"},
+        )
         try:
-            async with httpx.AsyncClient(timeout=httpx.Timeout(10.0)) as client:
+            async with httpx.AsyncClient(timeout=httpx.Timeout(25.0, connect=10.0)) as client:
                 resp = await client.post(
                     url,
                     headers={"Authorization": f"Bearer {self._settings.llm_api_key}"},
-                    json={
-                        "model": self._settings.llm_model_fast_router,
-                        "messages": [
-                            {"role": "system", "content": prompt},
-                            {"role": "user", "content": instruction[:500]},
-                        ],
-                        "temperature": 0.0,
-                        "max_tokens": 40,
-                    },
+                    json=payload,
                 )
                 if resp.status_code != 200:
                     return None
-                raw = resp.json()["choices"][0]["message"]["content"]
+                raw = str(resp.json()["choices"][0]["message"].get("content") or "")
                 start = raw.find("{")
                 end = raw.rfind("}")
                 if start >= 0 and end > start:

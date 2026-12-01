@@ -7,6 +7,7 @@ from typing import Any
 import httpx
 
 from foliarc_agent.config import Settings
+from foliarc_agent.streaming.llm_client import build_chat_completion_payload
 
 logger = logging.getLogger(__name__)
 
@@ -114,22 +115,26 @@ class StructuredMemoryExtractor:
             f"章节正文：\n{chapter_content[:7000]}"
         )
         url = f"{self._settings.llm_base_url.rstrip('/')}/chat/completions"
-        async with httpx.AsyncClient(timeout=httpx.Timeout(60.0, connect=10.0)) as client:
+        payload = build_chat_completion_payload(
+            self._settings,
+            model_alias="fast-router",
+            messages=[
+                {"role": "system", "content": _MEMORY_SYSTEM_PROMPT},
+                {"role": "user", "content": user_prompt},
+            ],
+            temperature=0.1,
+            max_tokens=1600,
+            stream=False,
+            response_format={"type": "json_object"},
+        )
+        async with httpx.AsyncClient(timeout=httpx.Timeout(90.0, connect=10.0)) as client:
             resp = await client.post(
                 url,
                 headers={"Authorization": f"Bearer {self._settings.llm_api_key}"},
-                json={
-                    "model": self._settings.llm_model_fast_router,
-                    "messages": [
-                        {"role": "system", "content": _MEMORY_SYSTEM_PROMPT},
-                        {"role": "user", "content": user_prompt},
-                    ],
-                    "temperature": 0.1,
-                    "max_tokens": 1600,
-                },
+                json=payload,
             )
             resp.raise_for_status()
-            raw = resp.json()["choices"][0]["message"]["content"].strip()
+            raw = str(resp.json()["choices"][0]["message"].get("content") or "").strip()
 
         start = raw.find("{")
         end = raw.rfind("}")
