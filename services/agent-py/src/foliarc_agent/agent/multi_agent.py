@@ -14,8 +14,15 @@ from pydantic import BaseModel, Field
 
 from foliarc_agent.agent.genre_profiles import GenreProfileRegistry
 from foliarc_agent.agent.mcp_client import McpLoreClient
+from foliarc_agent.agent.prose_polish import (
+    apply_paragraph_patches,
+    build_paragraph_patch_messages,
+    format_prose_scan_report,
+    parse_paragraph_patches,
+    scan_draft_prose,
+)
 from foliarc_agent.agent.router import FallbackStreamClient, IntentAndModelRouter
-from foliarc_agent.agent.skills import SkillRegistry
+from foliarc_agent.agent.skills import SkillRegistry, SkillSpec
 from foliarc_agent.config import Settings
 from foliarc_agent.rag.retriever import HybridRagRetriever
 from foliarc_agent.streaming.llm_client import LlmStreamChunk, LlmUpstreamError
@@ -70,6 +77,7 @@ class EditorialBlackboard(BaseModel):
     route_layer: str = "DEFAULT"
     route_reason: str = ""
     recommended_skill: str | None = None
+    secondary_skill: str | None = None
     model_plan: dict[str, str] = Field(
         default_factory=lambda: {
             "director": "fast-router",
@@ -92,6 +100,8 @@ class EditorialBlackboard(BaseModel):
     critic_passed: bool = False
     critic_issues: list[str] = Field(default_factory=list)
     critic_guidance: str = ""
+    critic_revision_mode: str = "FULL_REWRITE"
+    critic_target_paragraphs: list[int] = Field(default_factory=list)
     revision_count: int = Field(default=0, ge=0)
     max_revisions: int = MAX_CRITIC_REVISIONS
 
@@ -593,80 +603,125 @@ class EditorialTeamOrchestrator:
         while state.current_node in ("WRITER", "CRITIC"):
             if state.current_node == "WRITER":
                 if state.revision_count > 0:
+                    is_patch_mode = (
+                        state.critic_revision_mode == "PARAGRAPH_PATCH"
+                        and bool(state.critic_target_paragraphs)
+                        and bool(state.draft_text.strip())
+                    )
                     await emit(
                         "draft_reset",
                         {
                             "revision": state.revision_count,
-                            "reason": f"审稿编辑打回（得分 {state.critic_score}/100），开始第 {state.revision_count} 次返工重写",
+                            "reason": (
+                                f"审稿编辑建议局部润色第 {', '.join(f'P{p}' for p in state.critic_target_paragraphs)} 段"
+                                f"（得分 {state.critic_score}/100），开始第 {state.revision_count} 次定点精修"
+                                if is_patch_mode
+                                else f"审稿编辑打回（得分 {state.critic_score}/100），开始第 {state.revision_count} 次返工重写"
+                            ),
                         },
                         "writer",
                     )
 
-                skill_body = ""
-                if state.recommended_skill:
-                    spec = self._skills.load_skill(state.recommended_skill)
-                    if spec is not None:
-                        skill_body = spec.body
-                        await emit(
-                            "tool_call",
-                            {
-                                "call_id": f"skill-{state.step_no}",
-                                "tool": "load_writing_skill",
-                                "source": "skill",
-                                "arguments": {"skill_name": spec.name},
-                            },
-                            "writer",
-                        )
-                        await emit(
-                            "tool_result",
-                            {
-                                "call_id": f"skill-{state.step_no}",
-                                "tool": "load_writing_skill",
-                                "source": "skill",
-                                "success": True,
-                                "latency_ms": 1,
-                                "summary": f"已挂载写作技能包: {spec.name}",
-                            },
-                            "writer",
-                        )
-
-                writer_msgs = self._build_writer_messages(state, skill_body)
-                writer_model = state.model_plan.get("writer", "writer-main")
-                collected = await _collect_stream(
-                    agent="writer",
-                    model_alias=writer_model,
-                    messages=writer_msgs,
-                    temperature=0.8 if state.revision_count == 0 else 0.65,
-                    max_tokens=4096,
-                    stream_as="text_delta",
-                )
-                if collected.ctrl in ("PAUSE", "CANCEL"):
-                    state.draft_text = collected.text
-                    return self._make_result(
-                        "PAUSED" if collected.ctrl == "PAUSE" else "CANCELLED",
-                        state,
-                        total_in,
-                        total_cached,
-                        total_out,
-                    )
-                if not collected.text.strip():
-                    fallback_alias = "writer-main" if writer_model != "writer-main" else "fast-router"
+                selected_skills = self._select_skills_for_beats(state)
+                skill_sections: list[str] = []
+                for idx_skill, spec in enumerate(selected_skills):
+                    call_id = f"skill-{state.step_no}" if idx_skill == 0 else f"skill-{state.step_no}-sec"
+                    role_label = "主写作技能包" if idx_skill == 0 else "辅助写作技能规范"
+                    limit = 1800 if idx_skill == 0 else 900
+                    skill_sections.append(f"【{role_label} · {spec.name}】\n{spec.body[:limit]}")
                     await emit(
-                        "thought_delta",
+                        "tool_call",
                         {
-                            "content": (
-                                f"\n[正文空稿保护] {writer_model} 未生成正文"
-                                f"（finish_reason={collected.finish_reason or 'unknown'}），"
-                                f"自动切换至 {fallback_alias} 重新执笔\n"
-                            )
+                            "call_id": call_id,
+                            "tool": "load_writing_skill",
+                            "source": "skill",
+                            "arguments": {"skill_name": spec.name},
                         },
                         "writer",
                     )
+                    await emit(
+                        "tool_result",
+                        {
+                            "call_id": call_id,
+                            "tool": "load_writing_skill",
+                            "source": "skill",
+                            "success": True,
+                            "latency_ms": 1,
+                            "summary": f"已挂载{role_label}: {spec.name}",
+                        },
+                        "writer",
+                    )
+                skill_body = "\n\n".join(skill_sections)
+
+                writer_model = state.model_plan.get("writer", "writer-main")
+                patch_applied = False
+                if (
+                    state.revision_count > 0
+                    and state.critic_revision_mode == "PARAGRAPH_PATCH"
+                    and state.critic_target_paragraphs
+                    and state.draft_text.strip()
+                ):
+                    anchor_block = ""
+                    if state.genre_code or state.genre:
+                        anchor_block = GenreProfileRegistry.resolve(
+                            state.genre_code, state.genre
+                        ).format_style_anchor_block(state.style_anchors_text)
+                    elif state.style_anchors_text.strip():
+                        anchor_block = (
+                            "【本书文风锚点】\n" + state.style_anchors_text.strip()[:1000]
+                        )
+                    prose_issues = scan_draft_prose(state.draft_text, state.genre_code, state.genre)
+                    patch_msgs = build_paragraph_patch_messages(
+                        book_title=state.book_title,
+                        genre_code=state.genre_code,
+                        genre=state.genre,
+                        style_anchor_block=anchor_block,
+                        draft_text=state.draft_text,
+                        target_paragraphs=state.critic_target_paragraphs,
+                        critic_issues=state.critic_issues,
+                        critic_guidance=state.critic_guidance,
+                        prose_report=format_prose_scan_report(prose_issues),
+                    )
+                    patch_collected = await _collect_stream(
+                        agent="writer",
+                        model_alias=writer_model,
+                        messages=patch_msgs,
+                        temperature=0.6,
+                        max_tokens=2048,
+                        response_format={"type": "json_object"},
+                        stream_as="none",
+                    )
+                    if patch_collected.ctrl in ("PAUSE", "CANCEL"):
+                        return self._make_result(
+                            "PAUSED" if patch_collected.ctrl == "PAUSE" else "CANCELLED",
+                            state,
+                            total_in,
+                            total_cached,
+                            total_out,
+                        )
+                    patches = parse_paragraph_patches(patch_collected.text)
+                    patched_text, applied_count = apply_paragraph_patches(
+                        state.draft_text,
+                        patches,
+                        allowed_indices=set(state.critic_target_paragraphs),
+                    )
+                    if applied_count > 0:
+                        patch_applied = True
+                        state.draft_text = patched_text
+                        await emit(
+                            "thought_delta",
+                            {"content": f"\n[段落级精修] 已保留其余段落原文，仅定点改写 {applied_count} 个段落。\n"},
+                            "writer",
+                        )
+                        await emit("text_delta", {"content": patched_text}, "writer")
+
+                if not patch_applied:
+                    writer_msgs = self._build_writer_messages(state, skill_body)
                     collected = await _collect_stream(
                         agent="writer",
-                        model_alias=fallback_alias,
+                        model_alias=writer_model,
                         messages=writer_msgs,
-                        temperature=0.75,
+                        temperature=0.8 if state.revision_count == 0 else 0.65,
                         max_tokens=4096,
                         stream_as="text_delta",
                     )
@@ -680,14 +735,44 @@ class EditorialTeamOrchestrator:
                             total_out,
                         )
                     if not collected.text.strip():
-                        raise LlmUpstreamError(
-                            "执笔模型未生成任何正文内容（可能因推理思考链耗尽输出配额或触发上游内容限制），"
-                            "请重试或在「写作设置」切换为「默认主力模型」。",
-                            retryable=True,
-                            code="LLM_EMPTY_DRAFT",
+                        fallback_alias = "writer-main" if writer_model != "writer-main" else "fast-router"
+                        await emit(
+                            "thought_delta",
+                            {
+                                "content": (
+                                    f"\n[正文空稿保护] {writer_model} 未生成正文"
+                                    f"（finish_reason={collected.finish_reason or 'unknown'}），"
+                                    f"自动切换至 {fallback_alias} 重新执笔\n"
+                                )
+                            },
+                            "writer",
                         )
+                        collected = await _collect_stream(
+                            agent="writer",
+                            model_alias=fallback_alias,
+                            messages=writer_msgs,
+                            temperature=0.75,
+                            max_tokens=4096,
+                            stream_as="text_delta",
+                        )
+                        if collected.ctrl in ("PAUSE", "CANCEL"):
+                            state.draft_text = collected.text
+                            return self._make_result(
+                                "PAUSED" if collected.ctrl == "PAUSE" else "CANCELLED",
+                                state,
+                                total_in,
+                                total_cached,
+                                total_out,
+                            )
+                        if not collected.text.strip():
+                            raise LlmUpstreamError(
+                                "执笔模型未生成任何正文内容（可能因推理思考链耗尽输出配额或触发上游内容限制），"
+                                "请重试或在「写作设置」切换为「默认主力模型」。",
+                                retryable=True,
+                                code="LLM_EMPTY_DRAFT",
+                            )
 
-                state.draft_text = collected.text
+                    state.draft_text = collected.text
                 state.current_node = "CRITIC"
                 state.step_no += 1
                 await self._checkpoints.save(
@@ -756,11 +841,15 @@ class EditorialTeamOrchestrator:
                     state.critic_passed = True
                     state.critic_issues = []
                     state.critic_guidance = ""
+                    state.critic_revision_mode = "FULL_REWRITE"
+                    state.critic_target_paragraphs = []
                 else:
                     state.critic_score = int(parsed_review["score"])
                     state.critic_passed = bool(parsed_review["passed"])
                     state.critic_issues = list(parsed_review["issues"])
                     state.critic_guidance = str(parsed_review["revision_guidance"])
+                    state.critic_revision_mode = str(parsed_review.get("revision_mode") or "FULL_REWRITE")
+                    state.critic_target_paragraphs = list(parsed_review.get("target_paragraphs") or [])
 
                 reviewed_revision = state.revision_count
                 if not state.critic_passed and reviewed_revision < state.max_revisions:
@@ -869,18 +958,52 @@ class EditorialTeamOrchestrator:
                 except (httpx.HTTPError, ValueError, KeyError):
                     pass
 
+    def _select_skills_for_beats(self, state: EditorialBlackboard) -> list[SkillSpec]:
+        selected: list[SkillSpec] = []
+        primary: SkillSpec | None = None
+        if state.recommended_skill:
+            primary = self._skills.load_skill(state.recommended_skill)
+            if primary is not None:
+                selected.append(primary)
+
+        beats = state.outline_beats or _extract_beats(state.outline_text)
+        probe = "\n".join(part for part in (*beats, state.outline_text, state.instruction) if part).strip()
+        if not probe:
+            state.secondary_skill = None
+            return selected
+
+        candidates = self._skills.filter_for_genre(
+            state.genre_code or None,
+            state.sub_genre_tags or None,
+        )
+        best_secondary: SkillSpec | None = None
+        best_score = 0
+        for spec in candidates:
+            if primary is not None and spec.name == primary.name:
+                continue
+            score = sum(1 for trig in spec.triggers if trig and trig in probe)
+            if score > best_score:
+                best_score = score
+                best_secondary = spec
+
+        if best_secondary is not None and best_score >= 1:
+            state.secondary_skill = best_secondary.name
+            selected.append(best_secondary)
+        else:
+            state.secondary_skill = None
+        return selected
+
     async def _run_lorekeeper(
         self,
         state: EditorialBlackboard,
         emit: EmitWithAgentFn,
     ) -> tuple[str, list[dict[str, Any]]]:
-        """Collects grounded facts from MCP Lore Server, Milvus Hybrid RAG, and Structured Memory."""
+        """Collects grounded facts from MCP Lore Server, beat-aware Dual-Channel RAG, and Structured Memory."""
         brief_parts: list[str] = []
         citations: list[dict[str, Any]] = []
-        prev_tail = state.previous_chapters_context.strip()[-350:] if state.previous_chapters_context else ""
-        query_seed = f"{state.chapter_title} {state.instruction} {state.outline_text[:300]} {prev_tail}".strip()
+        fact_queries, style_query = _build_lore_queries(state)
 
-        # 1. MCP Novel Lore Bible
+        # 1. MCP Novel Lore Bible (budgeted <= 1600 chars so RAG/memory are never starved)
         if self._enable_mcp and state.owner_id and state.book_id:
             await emit(
                 "tool_call",
@@ -901,7 +1024,15 @@ class EditorialTeamOrchestrator:
                 ) as mcp:
                     bible_text = await mcp.read_bible_resource()
                 if bible_text.strip():
-                    brief_parts.append(f"【MCP 设定圣经】\n{bible_text[:2200]}")
+                    packed_bible, _ = _pack_lines_within_budget(
+                        "【MCP 设定圣经】",
+                        bible_text.strip().splitlines(),
+                        budget=1600,
+                    )
+                    if packed_bible:
+                        brief_parts.append(packed_bible)
+                    else:
+                        brief_parts.append(f"【MCP 设定圣经】\n{bible_text.strip()[:1600]}")
                 await emit(
                     "tool_result",
                     {
@@ -928,8 +1059,8 @@ class EditorialTeamOrchestrator:
                     "lorekeeper",
                 )
 
-        # 2. Milvus Hybrid RAG (with anti-spoiler filter chapter_no <= current_chapter_no)
-        if self._rag is not None and state.owner_id and state.book_id and query_seed:
+        # 2. Milvus Dual-Channel Beat-Aware Hybrid RAG (Facts/Continuity + STYLE_REF)
+        if self._rag is not None and state.owner_id and state.book_id and fact_queries:
             await emit(
                 "tool_call",
                 {
@@ -937,49 +1068,127 @@ class EditorialTeamOrchestrator:
                     "tool": "search_knowledge_base",
                     "source": "rag",
                     "arguments": {
-                        "query": query_seed[:120],
+                        "query": fact_queries[0][:120],
+                        "queries": fact_queries,
+                        "style_query": style_query,
                         "max_chapter_no": state.chapter_no,
                     },
                 },
                 "lorekeeper",
             )
             try:
-                rag_res = await self._rag.search(
-                    owner_id=state.owner_id,
-                    book_id=state.book_id,
-                    query=query_seed[:300],
-                    top_k=4,
-                    max_chapter_no=state.chapter_no,
-                    max_narrative_order=state.narrative_order,
-                    precision_mode=state.precision_mode,
-                    rewrite_query=False,
+                merged_facts: dict[str, dict[str, Any]] = {}
+                for fq in fact_queries:
+                    res = await self._rag.search(
+                        owner_id=state.owner_id,
+                        book_id=state.book_id,
+                        query=fq,
+                        top_k=4,
+                        max_chapter_no=state.chapter_no,
+                        max_narrative_order=state.narrative_order,
+                        precision_mode=state.precision_mode,
+                        rewrite_query=False,
+                    )
+                    for hit in res.get("hits", []):
+                        key = str(
+                            hit.get("parent_chunk_id")
+                            or f"{hit.get('document_id', '')}:{hit.get('scene_title', '')}"
+                        )
+                        prev = merged_facts.get(key)
+                        if prev is None or float(hit.get("score", 0.0)) > float(prev.get("score", 0.0)):
+                            merged_facts[key] = hit
+
+                fact_hits = sorted(
+                    merged_facts.values(),
+                    key=lambda h: float(h.get("score", 0.0)),
+                    reverse=True,
+                )[:4]
+                fact_keys = {
+                    str(h.get("parent_chunk_id") or f"{h.get('document_id', '')}:{h.get('scene_title', '')}")
+                    for h in fact_hits
+                }
+
+                style_hits: list[dict[str, Any]] = []
+                if style_query:
+                    style_res = await self._rag.search(
+                        owner_id=state.owner_id,
+                        book_id=state.book_id,
+                        query=style_query,
+                        top_k=2,
+                        doc_type="STYLE_REF",
+                        max_chapter_no=state.chapter_no,
+                        max_narrative_order=state.narrative_order,
+                        precision_mode=state.precision_mode,
+                        rewrite_query=False,
+                    )
+                    for hit in style_res.get("hits", []):
+                        key = str(
+                            hit.get("parent_chunk_id")
+                            or f"{hit.get('document_id', '')}:{hit.get('scene_title', '')}"
+                        )
+                        if key not in fact_keys:
+                            style_hits.append(hit)
+                    style_hits = style_hits[:2]
+
+                scope_labels = {
+                    "BOOK": "本书",
+                    "USER": "作者私库",
+                    "ASSIGNED": "定向资料",
+                    "GLOBAL": "公共参考",
+                }
+                fact_lines = [
+                    (
+                        f"- [{scope_labels.get(str(h.get('scope', 'BOOK')).upper(), '本书')} · "
+                        f"{h.get('document_title')} · Ch.{h.get('chapter_no', 0)}] "
+                        + _extract_centered_excerpt(
+                            str(h.get("parent_context", "")),
+                            str(h.get("matched_snippet", "")),
+                            max_chars=520,
+                        )
+                    )
+                    for h in fact_hits
+                ]
+                fact_block, fact_injected = _pack_lines_within_budget(
+                    "【多作用域混合检索参考（冲突优先级：本书 > 作者私库 > 定向资料 > 公共参考）】",
+                    fact_lines,
+                    budget=1800,
                 )
-                hits = rag_res.get("hits", [])
+                if fact_block:
+                    brief_parts.append(fact_block)
+
+                style_lines = [
+                    (
+                        f"- [{scope_labels.get(str(h.get('scope', 'GLOBAL')).upper(), '公共参考')} · "
+                        f"{h.get('document_title')} · {h.get('scene_title', '')}] "
+                        + _extract_centered_excerpt(
+                            str(h.get("parent_context", "")),
+                            str(h.get("matched_snippet", "")),
+                            max_chars=420,
+                        )
+                    )
+                    for h in style_hits
+                ]
+                style_block, style_injected = _pack_lines_within_budget(
+                    "【场景技法与描写参考（STYLE_REF：仅借鉴节奏与感官落笔方式，严禁照抄剧情）】",
+                    style_lines,
+                    budget=900,
+                )
+                if style_block:
+                    brief_parts.append(style_block)
+
+                injected_hits = fact_hits[:fact_injected] + style_hits[:style_injected]
                 citations = [
                     {
                         "document_title": h.get("document_title", ""),
                         "scene_title": h.get("scene_title", ""),
                         "chapter_no": h.get("chapter_no", 0),
                         "scope": h.get("scope", "BOOK"),
+                        "doc_type": h.get("doc_type", "WORLDBOOK"),
                         "score": h.get("score", 0.0),
                     }
-                    for h in hits
+                    for h in injected_hits
                 ]
-                if hits:
-                    scope_labels = {
-                        "BOOK": "本书",
-                        "USER": "作者私库",
-                        "ASSIGNED": "定向资料",
-                        "GLOBAL": "公共参考",
-                    }
-                    rag_lines = [
-                        f"- [{scope_labels.get(str(h.get('scope', 'BOOK')).upper(), '本书')} · {h.get('document_title')} · Ch.{h.get('chapter_no', 0)}] {h.get('parent_context', '')[:450]}"
-                        for h in hits
-                    ]
-                    brief_parts.append(
-                        "【多作用域混合检索参考（冲突优先级：本书 > 作者私库 > 定向资料 > 公共参考）】\n"
-                        + "\n".join(rag_lines)
-                    )
+                total_hits = len(fact_hits) + len(style_hits)
                 await emit(
                     "tool_result",
                     {
@@ -988,7 +1197,12 @@ class EditorialTeamOrchestrator:
                         "source": "rag",
                         "success": True,
                         "latency_ms": 40,
-                        "summary": f"混合召回 {len(hits)} 条设定/前文父块（防剧透 <= 第{state.chapter_no or '∞'}章）",
+                        "hit_count": total_hits,
+                        "injected_count": len(citations),
+                        "summary": (
+                            f"混合召回 {total_hits} 条（注入 {len(citations)} 条：事实/前文 {fact_injected} 条 + "
+                            f"技法 {style_injected} 条，防剧透 <= 第{state.chapter_no or '∞'}章）"
+                        ),
                     },
                     "lorekeeper",
                 )
@@ -1006,7 +1220,7 @@ class EditorialTeamOrchestrator:
                     "lorekeeper",
                 )
 
-        # 3. Structured Long-Term Memory (Character relations + Timeline)
+        # 3. Structured Long-Term Memory (Character relations + Timeline, independently budgeted)
         if state.owner_id and state.book_id:
             await emit(
                 "tool_call",
@@ -1041,10 +1255,12 @@ class EditorialTeamOrchestrator:
                             f"- 第{t['chapterNo']}章 {t['eventTitle']}: {t.get('summary', '')}"
                             for t in mem.get("timelineEvents", [])[-8:]
                         ]
-                        if rel_lines:
-                            brief_parts.append("【人物关系网】\n" + "\n".join(rel_lines))
-                        if tl_lines:
-                            brief_parts.append("【前文事件时间线】\n" + "\n".join(tl_lines))
+                        rel_block, rel_injected = _pack_lines_within_budget("【人物关系网】", rel_lines, budget=900)
+                        tl_block, tl_injected = _pack_lines_within_budget("【前文事件时间线】", tl_lines, budget=650)
+                        if rel_block:
+                            brief_parts.append(rel_block)
+                        if tl_block:
+                            brief_parts.append(tl_block)
                         await emit(
                             "tool_result",
                             {
@@ -1053,7 +1269,7 @@ class EditorialTeamOrchestrator:
                                 "source": "memory",
                                 "success": True,
                                 "latency_ms": 20,
-                                "summary": f"已加载 {len(rel_lines)} 条关系、{len(tl_lines)} 条时间线记忆",
+                                "summary": f"已加载 {rel_injected} 条关系、{tl_injected} 条时间线记忆",
                                 "hit_relation_ids": [str(r["id"]) for r in selected_relations if r.get("id")],
                             },
                             "lorekeeper",
@@ -1282,27 +1498,31 @@ class EditorialTeamOrchestrator:
         ]
         if state.book_title:
             static_prefix.append(f"当前作品：《{state.book_title}》（{state.genre or '长篇小说'}）")
+        anchor_block = ""
         if state.genre_code or state.genre:
             profile = GenreProfileRegistry.resolve(state.genre_code, state.genre)
             static_prefix.append(profile.format_writer_guard_block())
             if state.sub_genre_tags.strip():
                 static_prefix.append(f"【作品细分标签】{state.sub_genre_tags.strip()}")
+            anchor_block = profile.format_style_anchor_block(state.style_anchors_text)
+        elif state.style_anchors_text.strip():
+            anchor_block = (
+                "【本书文风锚点（L0 静态风格参考：请模仿句式长短、白描密度、对话节奏与用词克制度，严禁照抄剧情）】\n"
+                + state.style_anchors_text.strip()[:1000]
+            )
         # L0 Static Charter pinned in immutable System Prefix to maximize KV Cache hits
         if state.story_charter.strip():
             static_prefix.append(f"【作品故事宪章（L0 静态底座）】\n{state.story_charter.strip()[:1200]}")
         elif state.synopsis:
             static_prefix.append(f"【故事简介】\n{state.synopsis}")
-        if state.style_anchors_text.strip():
-            static_prefix.append(
-                "【本书文风锚点（L0 静态风格参考：请模仿句式长短、白描密度、对话节奏与用词克制度，严禁照抄剧情）】\n"
-                + state.style_anchors_text.strip()[:1000]
-            )
+        if anchor_block:
+            static_prefix.append(anchor_block)
         if skill_body:
-            static_prefix.append(f"【已挂载专项写作技能规范】\n{skill_body[:2500]}")
+            static_prefix.append(f"【已挂载专项写作技能规范】\n{skill_body[:2800]}")
 
         user_parts = [
             f"【作者批准的章节节拍大纲】\n{state.outline_text}",
-            f"【设定管家核验简报（L4 强约束）】\n{state.lore_brief[:3000]}",
+            f"【设定管家核验简报（L4 强约束）】\n{state.lore_brief[:5800]}",
         ]
         if state.rolling_summary_context.strip():
             user_parts.append(f"【前文阶段脉络与近期章摘（L2）】\n{state.rolling_summary_context.strip()[:4200]}")
@@ -1325,13 +1545,24 @@ class EditorialTeamOrchestrator:
         if state.instruction.strip():
             user_parts.append(f"【作者补充要求】\n{state.instruction.strip()}")
         if state.revision_count > 0 and state.critic_guidance:
-            user_parts.append(
+            prose_report = format_prose_scan_report(
+                scan_draft_prose(state.draft_text, state.genre_code, state.genre)
+            )
+            draft_view = (
+                state.draft_text
+                if len(state.draft_text) <= 4200
+                else state.draft_text[:2800] + "\n...(中段略)...\n" + state.draft_text[-1400:]
+            )
+            revision_block = (
                 f"【审稿编辑打回返工意见（第 {state.revision_count} 次重写，务必逐条修复）】\n"
                 f"上稿得分：{state.critic_score}/100\n"
                 f"问题清单：{'; '.join(state.critic_issues)}\n"
-                f"修改建议：{state.critic_guidance}\n\n"
-                f"【上一稿待修订正文】\n{state.draft_text[:3000]}"
+                f"修改建议：{state.critic_guidance}\n"
             )
+            if prose_report:
+                revision_block += f"语言预检提醒：\n{prose_report}\n"
+            revision_block += f"\n【上一稿待修订正文】\n{draft_view}"
+            user_parts.append(revision_block)
         return [
             {"role": "system", "content": "\n\n".join(static_prefix)},
             {"role": "user", "content": "\n\n".join(user_parts)},
@@ -1354,6 +1585,7 @@ class EditorialTeamOrchestrator:
             "6. 死亡墓碑与视角红线：检查是否出现已亡角色无故复活，或当前 POV 视角角色凭空知晓【幕后客观事实】（读心术/视角越权）\n"
             + genre_rubric
             + '请仅输出严格 JSON 对象：{"passed": true/false, "score": 0-100, "issues": ["问题1"], "revision_guidance": "具体修改指令"}'
+            + '\n若仅存在局部语言套话、直白情绪播报或句式重复（无情节/设定/OOC/衔接硬伤），可额外返回 "revision_mode": "PARAGRAPH_PATCH", "target_paragraphs": [段落号]（最多 3 个自然段），触发段落级定点精修；存在情节/设定/衔接硬伤时默认整章重写（"revision_mode": "FULL_REWRITE"）。'
             + "\n评分 >= 78 且无硬伤时 passed 为 true；否则 passed 为 false 并给出可执行修改意见。"
             + "\n思考过程请简明扼要，不要在思考中重复大段抄写大纲，务必输出完整合法 JSON。"
         )
@@ -1374,8 +1606,19 @@ class EditorialTeamOrchestrator:
             )
         if state.previous_chapters_context.strip():
             user_sections.append(f"【上一章结尾参考】\n{state.previous_chapters_context.strip()[-1800:]}")
-        user_sections.append(f"【设定核验简报】\n{state.lore_brief[:2500]}")
-        user_sections.append(f"【待审稿正文（第 {state.revision_count + 1} 稿）】\n{state.draft_text[:4500]}")
+        user_sections.append(f"【设定核验简报】\n{state.lore_brief[:4000]}")
+        prose_issues = scan_draft_prose(state.draft_text, state.genre_code, state.genre)
+        if prose_issues:
+            user_sections.append(
+                "【全文确定性语言与套话预检（覆盖全稿自然段 [P1]..[PN]）】\n"
+                + format_prose_scan_report(prose_issues)
+            )
+        draft_for_critic = (
+            state.draft_text
+            if len(state.draft_text) <= 4800
+            else state.draft_text[:3200] + "\n...(中段略，全文套话预检已覆盖全稿)...\n" + state.draft_text[-1500:]
+        )
+        user_sections.append(f"【待审稿正文（第 {state.revision_count + 1} 稿）】\n{draft_for_critic}")
         return [
             {"role": "system", "content": sys_prompt},
             {"role": "user", "content": "\n\n".join(user_sections)},
@@ -1399,6 +1642,85 @@ class EditorialTeamOrchestrator:
             route_intent=state.route_intent,
             revision_count=state.revision_count,
         )
+
+
+def _build_lore_queries(state: EditorialBlackboard) -> tuple[list[str], str]:
+    """Build beat-aware continuity/fact queries and a dedicated STYLE_REF craft query."""
+    beats = state.outline_beats or _extract_beats(state.outline_text)
+    prev_tail = state.previous_chapters_context.strip()[-180:] if state.previous_chapters_context else ""
+
+    fact_queries: list[str] = []
+    if len(beats) >= 3:
+        q1 = " ".join(
+            p for p in (state.chapter_title, state.instruction[:120], *beats[:2], prev_tail) if p
+        ).strip()
+        q2 = " ".join(p for p in (state.chapter_title, *beats[2:6]) if p).strip()
+        if q1:
+            fact_queries.append(q1[:240])
+        if q2 and q2[:240] != (fact_queries[0] if fact_queries else ""):
+            fact_queries.append(q2[:240])
+    else:
+        combined = " ".join(
+            p for p in (state.chapter_title, state.instruction, *beats, state.outline_text[:240], prev_tail) if p
+        ).strip()
+        if combined:
+            fact_queries.append(combined[:260])
+
+    genre_hint = ""
+    if state.genre_code or state.genre:
+        genre_hint = GenreProfileRegistry.resolve(state.genre_code, state.genre).short_name
+    beat_hint = " ".join(beats[:3]) if beats else state.outline_text[:140]
+    style_query = " ".join(
+        p for p in (genre_hint, state.sub_genre_tags, beat_hint, state.instruction[:80]) if p
+    ).strip()[:180]
+    return fact_queries, style_query
+
+
+def _extract_centered_excerpt(parent_text: str, snippet: str, max_chars: int = 520) -> str:
+    """Slice parent chunk around the matched snippet so relevant context isn't clipped at head."""
+    text = parent_text.strip()
+    if len(text) <= max_chars:
+        return text
+    anchor = snippet.strip()[:36]
+    if anchor:
+        pos = text.find(anchor)
+        if pos >= 0:
+            half = max_chars // 2
+            start = max(0, pos - half)
+            end = min(len(text), start + max_chars)
+            if end - start < max_chars:
+                start = max(0, end - max_chars)
+            body = text[start:end].strip()
+            if start > 0:
+                body = "…" + body
+            if end < len(text):
+                body = body + "…"
+            return body
+    return text[:max_chars].rstrip() + "…"
+
+
+def _pack_lines_within_budget(header: str, lines: list[str], budget: int) -> tuple[str, int]:
+    """Pack complete lines under a character budget without breaking items mid-sentence."""
+    if not lines or budget <= len(header) + 2:
+        return "", 0
+    kept: list[str] = []
+    used = len(header) + 1
+    for line in lines:
+        clean = line.strip()
+        if not clean:
+            continue
+        cost = len(clean) + 1
+        if kept and used + cost > budget:
+            break
+        if not kept and used + cost > budget:
+            avail = max(40, budget - used - 1)
+            kept.append(clean[:avail].rstrip() + "…")
+            break
+        kept.append(clean)
+        used += cost
+    if not kept:
+        return "", 0
+    return header + "\n" + "\n".join(kept), len(kept)
 
 
 def _extract_beats(outline_text: str) -> list[str]:
@@ -1499,11 +1821,28 @@ def _parse_critic_json(
         passed = bool(obj.get("passed", score >= 78))
         issues = [str(x).strip() for x in (obj.get("issues") or []) if str(x).strip()]
         guidance = str(obj.get("revision_guidance") or "").strip()
+        raw_targets = obj.get("target_paragraphs") or []
+        targets: list[int] = []
+        if isinstance(raw_targets, list):
+            for t in raw_targets:
+                if isinstance(t, bool):
+                    continue
+                try:
+                    val = int(t)
+                except (TypeError, ValueError):
+                    continue
+                if val >= 1 and val not in targets:
+                    targets.append(val)
+        targets = targets[:3]
+        raw_mode = str(obj.get("revision_mode") or "").strip().upper()
+        revision_mode = "PARAGRAPH_PATCH" if (raw_mode == "PARAGRAPH_PATCH" and targets) else "FULL_REWRITE"
         return {
             "passed": passed,
             "score": score,
             "issues": issues[:6],
             "revision_guidance": guidance,
+            "revision_mode": revision_mode,
+            "target_paragraphs": targets,
         }
 
     issue = (

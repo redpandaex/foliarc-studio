@@ -24,6 +24,7 @@ class GenreProfile:
     critic_rubric: tuple[str, ...]
     summary_focus: str
     default_skill: str | None = None
+    default_style_anchor: str = ""
 
     def format_writer_guard_block(self) -> str:
         anti = "；".join(self.anti_cliche_rules)
@@ -32,6 +33,20 @@ class GenreProfile:
             f"- 写作基调：{self.style_principles}\n"
             f"- 严禁套话与出戏词：{anti}"
         )
+
+    def format_style_anchor_block(self, author_anchors_text: str = "") -> str:
+        if author_anchors_text.strip():
+            return (
+                "【本书文风锚点（L0 静态风格参考：请模仿句式长短、白描密度、对话节奏与用词克制度，严禁照抄剧情）】\n"
+                + author_anchors_text.strip()[:1000]
+            )
+        if self.default_style_anchor.strip():
+            return (
+                f"【本题材默认文风正例（L0 静态风格参考 · {self.display_name}：作者未自设锚点时生效，"
+                "请模仿其叙述距离、句式节奏与细节克制度，严禁照抄内容）】\n"
+                + self.default_style_anchor.strip()[:800]
+            )
+        return ""
 
     def format_director_pattern_block(self) -> str:
         return (
@@ -83,6 +98,11 @@ _PROFILES: tuple[GenreProfile, ...] = (
         ),
         summary_focus="境界突破、秘术消耗、资源法宝得失与宗门势力格局变动",
         default_skill="combat-scene",
+        default_style_anchor=(
+            "【叙事距离与节奏】第三人称贴近视角，句式短促有受力感，术法交锋必写灵力滞涩与物理反震。\n"
+            "【示范片段】\n"
+            "青石阶被剑气削去半寸，碎石滚进枯井。陈砚没急着递出第二剑，只把左手按回腰侧——方才硬接那记震掌，虎口裂开的血已经顺着袖口凉到腕骨。他抬眼看檐上那道灰影：对方靴底沾着新翻的松针，呼吸却压得比风声还轻，显然还留着三成气机。山门外的铜漏刚滴完子时二刻，再拖过半盏茶，护山阵的灵石就该见底了。"
+        ),
     ),
     GenreProfile(
         code="HORROR_SUPERNATURAL",
@@ -111,6 +131,11 @@ _PROFILES: tuple[GenreProfile, ...] = (
         ),
         summary_focus="异常感官细节、精确规则措辞、禁忌触发条件与角色认知盲区",
         default_skill="horror-atmosphere",
+        default_style_anchor=(
+            "【叙事距离与节奏】紧贴主角感官，白描日常物件的一处微小错位；严禁直呼“恐怖/害怕”，把压迫感交给温差、声响与停顿。\n"
+            "【示范片段】\n"
+            "值班室的挂钟停在十一点四十二分，秒针却还在同一格里一跳一跳地响。周彻把保温杯放回桌面，指腹摸到杯底一圈未干的水渍——他进门时明明擦过桌子。走廊尽头的声控灯灭了，门缝底下透进来的不是楼道里的冷白光，而是楼下杂物间那盏坏了半个月的钨丝黄灯。门外没有敲门声，只有鞋底蹭过水磨石的短促摩擦，停在第三步的位置。"
+        ),
     ),
     GenreProfile(
         code="CLASSICAL_HISTORICAL",
@@ -138,6 +163,11 @@ _PROFILES: tuple[GenreProfile, ...] = (
         ),
         summary_focus="礼法暗示、称谓与官职变更、官场/宗族利益格局及历法时序",
         default_skill="classical-prose",
+        default_style_anchor=(
+            "【叙事距离与节奏】节制白描，借器物、座次、称谓与礼数留白折射人心暗涌，忌现代口语与情绪宣泄。\n"
+            "【示范片段】\n"
+            "堂下炭盆刚换过银骨炭，灰面还浮着一层白霜。沈知微立在东阶檐下，将袖口收进半寸，等里间门帘挑起才俯身唱喏。座上这位老主事连茶盏盖也未揭，只拿指甲轻轻刮着瓷沿，问了一句：“令尊在淮安任上，近来可好？”一句话落定，东厢里翻账册的声响立时停了。沈知微垂目答完，眼角余光只扫见案角那封朱批旧帖——封口泥早已拆过，偏又重新压了一道私印。"
+        ),
     ),
     GenreProfile(
         code="MYSTERY_THRILLER",
@@ -165,6 +195,11 @@ _PROFILES: tuple[GenreProfile, ...] = (
         ),
         summary_focus="精确时间点、物证位置、口供矛盾（严格区分客观事实与人物声称）",
         default_skill="fair-play-clues",
+        default_style_anchor=(
+            "【叙事距离与节奏】先写可观测物证与动作，再写谨慎推论，最后写验证缺口；对话留出供词缝隙。\n"
+            "【示范片段】\n"
+            "门锁舌面上没有新近撬痕，反倒是门框内侧高一米四的位置，蹭着半道灰白色的石膏粉。陆衡蹲下身，把证物袋贴在尺旁拍了两张照，没急着下结论，只抬头问报案人：“你说十点十分回来时灯是熄的，可开关面板上这层浮灰，只有左角被指腹抹开过？”对方手里的钥匙串轻轻碰响了一声，随即改口说自己摸黑碰错了墙。"
+        ),
     ),
     GenreProfile(
         code="SCIFI_APOCALYPSE",
@@ -192,6 +227,11 @@ _PROFILES: tuple[GenreProfile, ...] = (
         ),
         summary_focus="科技铁律、资源消耗账目、时间跨度与系统/组织权限变动",
         default_skill="scifi-hard-logic",
+        default_style_anchor=(
+            "【叙事距离与节奏】工业质感优先，把压迫感落到仪表读数、气压声、耗材余量与物理约束上。\n"
+            "【示范片段】\n"
+            "气闸室的压力表卡在六十八千帕不动，回收泵每隔七秒就发出一声空转的闷响。宋凛把磁吸扳手扣回工具带，指尖沿着密封胶条摸了半圈——低温让橡胶边缘硬得像铁皮，右下方缺了指甲盖大的一块。头盔面罩内侧已经蒙上薄雾，呼吸阀里传来二氧化碳吸附罐饱和前的轻微酸味。按目前漏速，三号舱撑不到下一次中继窗口打开，要么切掉二号温室的循环风，要么现在就封死外门。"
+        ),
     ),
     GenreProfile(
         code="URBAN_REALISM",
@@ -219,6 +259,11 @@ _PROFILES: tuple[GenreProfile, ...] = (
         ),
         summary_focus="利益交换、关系温度变化、关键约定与现实阻碍",
         default_skill="urban-tension",
+        default_style_anchor=(
+            "【叙事距离与节奏】克制写实，对话重潜台词与利益交换，用职场/生活具体动作替代空洞情绪形容。\n"
+            "【示范片段】\n"
+            "会议室空调开到二十度，杯底的水珠把项目预算表浸湿了一角。许明远没有接对方递来的补充协议，只把笔记本合上一半，问了句：“法务那边昨晚把对赌回购的触发口径改过一版，王总拿到的是几点发的那封？”对面笑容没塌，却先把钢笔帽套了回去，顺手把文件往自己这边拉回两寸：“老许，大家都是为了三季度能按时交割，有些条款不必写太死。”"
+        ),
     ),
 )
 
