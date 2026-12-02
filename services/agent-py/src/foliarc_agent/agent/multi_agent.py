@@ -5,6 +5,7 @@ import contextlib
 import json
 import logging
 import re
+import time
 from collections.abc import Awaitable, Callable
 from dataclasses import dataclass
 from typing import Any, Literal, Protocol
@@ -385,7 +386,9 @@ class EditorialTeamOrchestrator:
                         parts.append(chunk.content_delta)
                         if stream_as == "text_delta":
                             await emit("text_delta", {"content": chunk.content_delta}, agent)
-                        elif stream_as in ("outline_delta", "thought_delta"):
+                        elif stream_as == "outline_delta":
+                            await emit("outline_delta", {"content": chunk.content_delta}, agent)
+                        elif stream_as == "thought_delta":
                             await emit(
                                 "thought_delta",
                                 {"content": chunk.content_delta},
@@ -1076,6 +1079,7 @@ class EditorialTeamOrchestrator:
                 },
                 "lorekeeper",
             )
+            rag_started = time.perf_counter()
             try:
                 merged_facts: dict[str, dict[str, Any]] = {}
                 for fq in fact_queries:
@@ -1179,16 +1183,25 @@ class EditorialTeamOrchestrator:
                 injected_hits = fact_hits[:fact_injected] + style_hits[:style_injected]
                 citations = [
                     {
-                        "document_title": h.get("document_title", ""),
-                        "scene_title": h.get("scene_title", ""),
-                        "chapter_no": h.get("chapter_no", 0),
-                        "scope": h.get("scope", "BOOK"),
-                        "doc_type": h.get("doc_type", "WORLDBOOK"),
-                        "score": h.get("score", 0.0),
+                        "document_id": str(h.get("document_id", "")),
+                        "parent_chunk_id": str(h.get("parent_chunk_id", "")),
+                        "document_title": str(h.get("document_title", "")),
+                        "scene_title": str(h.get("scene_title", "")),
+                        "chapter_no": int(h.get("chapter_no", 0) or 0),
+                        "scope": str(h.get("scope", "BOOK")),
+                        "doc_type": str(h.get("doc_type", "WORLDBOOK")),
+                        "score": round(float(h.get("score", 0.0) or 0.0), 4),
+                        "matched_snippet": str(h.get("matched_snippet", ""))[:240],
+                        "excerpt": _extract_centered_excerpt(
+                            str(h.get("parent_context", "")),
+                            str(h.get("matched_snippet", "")),
+                            max_chars=420,
+                        ),
                     }
                     for h in injected_hits
                 ]
                 total_hits = len(fact_hits) + len(style_hits)
+                rag_latency_ms = max(1, int((time.perf_counter() - rag_started) * 1000))
                 await emit(
                     "tool_result",
                     {
@@ -1196,9 +1209,10 @@ class EditorialTeamOrchestrator:
                         "tool": "search_knowledge_base",
                         "source": "rag",
                         "success": True,
-                        "latency_ms": 40,
+                        "latency_ms": rag_latency_ms,
                         "hit_count": total_hits,
                         "injected_count": len(citations),
+                        "citations": citations,
                         "summary": (
                             f"混合召回 {total_hits} 条（注入 {len(citations)} 条：事实/前文 {fact_injected} 条 + "
                             f"技法 {style_injected} 条，防剧透 <= 第{state.chapter_no or '∞'}章）"
@@ -1207,6 +1221,7 @@ class EditorialTeamOrchestrator:
                     "lorekeeper",
                 )
             except (httpx.HTTPError, RuntimeError, ValueError, OSError) as exc:
+                rag_latency_ms = max(1, int((time.perf_counter() - rag_started) * 1000))
                 await emit(
                     "tool_result",
                     {
@@ -1214,7 +1229,7 @@ class EditorialTeamOrchestrator:
                         "tool": "search_knowledge_base",
                         "source": "rag",
                         "success": False,
-                        "latency_ms": 10,
+                        "latency_ms": rag_latency_ms,
                         "summary": f"知识库检索降级跳过: {str(exc)[:80]}",
                     },
                     "lorekeeper",

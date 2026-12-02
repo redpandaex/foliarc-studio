@@ -62,6 +62,15 @@ def local_hash_embed(text: str, dim: int = 1024) -> list[float]:
     return [v * inv for v in vec]
 
 
+_AUTO_DIMENSIONS_MODEL_MARKERS = (
+    "gemini-embedding",
+    "text-embedding-3",
+    "text-embedding-v3",
+    "text-embedding-v4",
+    "qwen3-embedding",
+)
+
+
 class EmbeddingProvider:
     """Dual-mode embedding client: remote OpenAI-compatible API with local fallback."""
 
@@ -76,6 +85,19 @@ class EmbeddingProvider:
     def dim(self) -> int:
         return self._settings.embedding_dim
 
+    @property
+    def model(self) -> str:
+        return self._settings.llm_model_embed
+
+    def _should_send_dimensions(self) -> bool:
+        flag = (getattr(self._settings, "embedding_send_dimensions", "auto") or "auto").strip().lower()
+        if flag in {"true", "1", "yes", "on"}:
+            return True
+        if flag in {"false", "0", "no", "off"}:
+            return False
+        model_name = (self._settings.llm_model_embed or "").strip().lower()
+        return any(marker in model_name for marker in _AUTO_DIMENSIONS_MODEL_MARKERS)
+
     async def embed_texts(self, texts: list[str]) -> list[list[float]]:
         if not texts:
             return []
@@ -88,15 +110,22 @@ class EmbeddingProvider:
             "Authorization": f"Bearer {self._settings.embedding_api_key}",
             "Content-Type": "application/json",
         }
+        send_dimensions = self._should_send_dimensions() and self.dim > 0
         vectors: list[list[float]] = []
         batch_size = 32
         async with httpx.AsyncClient(timeout=httpx.Timeout(60.0, connect=10.0)) as client:
             for start in range(0, len(texts), batch_size):
                 batch = texts[start : start + batch_size]
+                req_body: dict[str, object] = {
+                    "model": self._settings.llm_model_embed,
+                    "input": batch,
+                }
+                if send_dimensions:
+                    req_body["dimensions"] = self.dim
                 resp = await client.post(
                     url,
                     headers=headers,
-                    json={"model": self._settings.llm_model_embed, "input": batch},
+                    json=req_body,
                 )
                 resp.raise_for_status()
                 payload = resp.json()

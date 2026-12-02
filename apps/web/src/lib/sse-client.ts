@@ -5,6 +5,7 @@ export type SseEventType =
   | "run_started"
   | "route_decision"
   | "agent_handoff"
+  | "outline_delta"
   | "thought_delta"
   | "tool_call"
   | "tool_result"

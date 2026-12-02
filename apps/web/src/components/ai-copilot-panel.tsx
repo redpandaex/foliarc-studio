@@ -1,12 +1,20 @@
 "use client";
 
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
-import { Bookmark, SlidersHorizontal, Sparkles, X } from "lucide-react";
+import { Bookmark, BookOpen, SlidersHorizontal, Sparkles, X } from "lucide-react";
 import {
   ForeshadowingDirectorTray,
   useDirectorOptions,
 } from "@/components/foreshadowing-director-slot";
 import { ShinyText } from "@/components/motion/shiny-text";
+import {
+  Dialog,
+  DialogClose,
+  DialogContent,
+  DialogDescription,
+  DialogHeader,
+  DialogTitle,
+} from "@/components/ui/dialog";
 import { Switch } from "@/components/ui/switch";
 import { Button } from "@/components/ui/button";
 import { useToast } from "@/components/ui/toast";
@@ -83,6 +91,19 @@ interface OutlineApprovalState {
   message?: string;
 }
 
+interface RagCitationItem {
+  documentId: string;
+  parentChunkId: string;
+  documentTitle: string;
+  sceneTitle: string;
+  chapterNo: number;
+  scope: string;
+  docType: string;
+  score: number;
+  matchedSnippet: string;
+  excerpt: string;
+}
+
 interface PersistedRunSnapshot {
   chapterId?: string | null;
   sectionId?: string | null;
@@ -104,6 +125,72 @@ interface PersistedRunSnapshot {
   criticInfo?: CriticInfo | null;
   outlineApproval?: OutlineApprovalState | null;
   hitRelationIds?: string[];
+  ragCitations?: RagCitationItem[];
+}
+
+const RAG_SCOPE_META: Record<string, { label: string; className: string }> = {
+  BOOK: {
+    label: "本书",
+    className: "border-primary/30 bg-primary-soft text-primary-soft-foreground",
+  },
+  USER: {
+    label: "作者私库",
+    className: "border-status-info-border bg-status-info-bg text-status-info",
+  },
+  ASSIGNED: {
+    label: "定向资料",
+    className: "border-status-warning-border bg-status-warning-bg text-status-warning",
+  },
+  GLOBAL: {
+    label: "公共参考",
+    className: "border-border bg-muted text-muted-foreground",
+  },
+};
+
+const RAG_DOC_TYPE_LABEL: Record<string, string> = {
+  CHAPTER: "章节前文",
+  WORLDBOOK: "世界观设定",
+  CHARACTER: "人物档案",
+  OUTLINE: "故事大纲",
+  STYLE_REF: "技法参考",
+  PLOT_NOTES: "剧情笔记",
+};
+
+function normalizeRagCitations(raw: unknown): RagCitationItem[] {
+  if (!Array.isArray(raw)) return [];
+  const items: RagCitationItem[] = [];
+  const seen = new Set<string>();
+  for (const entry of raw) {
+    if (!entry || typeof entry !== "object") continue;
+    const obj = entry as Record<string, unknown>;
+    const documentId = String(obj.document_id ?? obj.documentId ?? "").trim();
+    const parentChunkId = String(obj.parent_chunk_id ?? obj.parentChunkId ?? "").trim();
+    const documentTitle = String(obj.document_title ?? obj.documentTitle ?? "").trim();
+    const sceneTitle = String(obj.scene_title ?? obj.sceneTitle ?? "").trim();
+    const chapterNo = Number(obj.chapter_no ?? obj.chapterNo ?? 0) || 0;
+    const scope = String(obj.scope ?? "BOOK").trim().toUpperCase() || "BOOK";
+    const docType = String(obj.doc_type ?? obj.docType ?? "WORLDBOOK").trim().toUpperCase() || "WORLDBOOK";
+    const score = Number(obj.score ?? 0) || 0;
+    const matchedSnippet = String(obj.matched_snippet ?? obj.matchedSnippet ?? "").trim();
+    const excerpt = String(obj.excerpt ?? matchedSnippet).trim();
+    if (!documentTitle && !excerpt && !matchedSnippet) continue;
+    const dedupeKey = parentChunkId || `${documentId}:${documentTitle}:${sceneTitle}:${chapterNo}:${excerpt.slice(0, 40)}`;
+    if (seen.has(dedupeKey)) continue;
+    seen.add(dedupeKey);
+    items.push({
+      documentId,
+      parentChunkId,
+      documentTitle: documentTitle || "未命名参考资料",
+      sceneTitle,
+      chapterNo,
+      scope,
+      docType,
+      score,
+      matchedSnippet,
+      excerpt: excerpt || matchedSnippet,
+    });
+  }
+  return items;
 }
 
 const ACTION_OPTIONS: { value: RunAction; label: string }[] = [
@@ -324,6 +411,8 @@ export function AiCopilotPanel({
   const [completedStages, setCompletedStages] = useState<string[]>([]);
   const [criticInfo, setCriticInfo] = useState<CriticInfo | null>(null);
   const [hitRelationIds, setHitRelationIds] = useState<string[]>([]);
+  const [ragCitations, setRagCitations] = useState<RagCitationItem[]>([]);
+  const [citationsOpen, setCitationsOpen] = useState(false);
   const [outlineApproval, setOutlineApproval] = useState<OutlineApprovalState | null>(null);
   const [editedOutline, setEditedOutline] = useState("");
   const [approvalFeedback, setApprovalFeedback] = useState("");
@@ -496,6 +585,7 @@ export function AiCopilotPanel({
         criticInfo?: CriticInfo | null;
         outlineApproval?: OutlineApprovalState | null;
         hitRelationIds?: string[];
+        ragCitations?: RagCitationItem[];
       },
     ) => {
       sseHandleRef.current?.disconnect();
@@ -517,6 +607,7 @@ export function AiCopilotPanel({
       let accCritic = seed.criticInfo ?? null;
       let accOutline = seed.outlineApproval ?? null;
       let accHitRelations = [...(seed.hitRelationIds ?? [])];
+      let accRagCitations = [...(seed.ragCitations ?? [])];
       let accState: StreamConnectionState = "connecting";
 
       const buildSnap = (nextState: StreamConnectionState): PersistedRunSnapshot => ({
@@ -538,6 +629,7 @@ export function AiCopilotPanel({
         criticInfo: accCritic,
         outlineApproval: accOutline,
         hitRelationIds: accHitRelations,
+        ragCitations: accRagCitations,
       });
 
       const markStageCompleted = (stageId: string) => {
@@ -621,18 +713,20 @@ export function AiCopilotPanel({
             }
             if (toA) activateAgent(toA);
             scheduleSnapshotPersist(buildSnap("streaming"));
+          } else if (envelope.type === "outline_delta") {
+            const delta = String(envelope.payload.content ?? "");
+            if (!accLiveOutline && !userToggledThoughtRef.current) {
+              setShowThought(false);
+            }
+            accLiveOutline += delta;
+            setLiveOutlineText(accLiveOutline);
+            scheduleSnapshotPersist(buildSnap("streaming"));
           } else if (envelope.type === "thought_delta") {
             const delta = String(envelope.payload.content ?? "");
             const thoughtAgent = envelope.agent ?? null;
             if (thoughtAgent === "critic") {
               accCriticThought += delta;
               setLiveCriticThought(accCriticThought);
-            }
-            if (seed.mode === "MULTI_AGENT" && thoughtAgent === "director") {
-              accLiveOutline += delta;
-              setLiveOutlineText(accLiveOutline);
-              scheduleSnapshotPersist(buildSnap("streaming"));
-              return;
             }
             if (thoughtAgent && thoughtAgent !== lastThoughtAgent) {
               const label = THOUGHT_AGENT_LABEL[thoughtAgent];
@@ -643,7 +737,7 @@ export function AiCopilotPanel({
             }
             accThought += delta;
             setThoughtText(accThought);
-            if (!accText && !userToggledThoughtRef.current) {
+            if (!accText && !accLiveOutline && !userToggledThoughtRef.current) {
               setShowThought(true);
             }
             scheduleSnapshotPersist(buildSnap("streaming"));
@@ -664,12 +758,22 @@ export function AiCopilotPanel({
             setGeneratedText(accText);
             scheduleSnapshotPersist(buildSnap("streaming"));
           } else if (envelope.type === "tool_result") {
+            let changed = false;
             const rawIds = envelope.payload.hit_relation_ids;
             if (Array.isArray(rawIds) && rawIds.length > 0) {
               accHitRelations = Array.from(
                 new Set(rawIds.map((id) => String(id).trim()).filter(Boolean)),
               );
               setHitRelationIds(accHitRelations);
+              changed = true;
+            }
+            const parsedCitations = normalizeRagCitations(envelope.payload.citations);
+            if (parsedCitations.length > 0) {
+              accRagCitations = parsedCitations;
+              setRagCitations(accRagCitations);
+              changed = true;
+            }
+            if (changed) {
               scheduleSnapshotPersist(buildSnap("streaming"));
             }
           } else if (envelope.type === "critic_review") {
@@ -781,6 +885,8 @@ export function AiCopilotPanel({
       setCompletedStages([]);
       setCriticInfo(null);
       setHitRelationIds([]);
+      setRagCitations([]);
+      setCitationsOpen(false);
       setOutlineApproval(null);
       setEditedOutline("");
       setApprovalFeedback("");
@@ -857,6 +963,8 @@ export function AiCopilotPanel({
           (seedMode === "MULTI_AGENT" ? "director" : "writer");
         const seedStages = canIncrementalResume ? (sameSaved?.completedStages ?? []) : [];
         const seedCritic = canIncrementalResume ? (sameSaved?.criticInfo ?? null) : null;
+        const seedHitRelations = canIncrementalResume ? (sameSaved?.hitRelationIds ?? []) : [];
+        const seedRagCitations = canIncrementalResume ? normalizeRagCitations(sameSaved?.ragCitations) : [];
 
         bindOutput(liveRun, sameSaved?.selectionTask);
         setMode(seedMode);
@@ -872,6 +980,9 @@ export function AiCopilotPanel({
         setActiveAgent(seedAgent);
         setCompletedStages(seedStages);
         setCriticInfo(seedCritic);
+        setHitRelationIds(seedHitRelations);
+        setRagCitations(seedRagCitations);
+        setCitationsOpen(false);
         setOutlineApproval(null);
         setStatusDetail("已自动恢复进行中的创作任务...");
 
@@ -890,6 +1001,8 @@ export function AiCopilotPanel({
           completedStages: seedStages,
           criticInfo: seedCritic,
           outlineApproval: null,
+          hitRelationIds: seedHitRelations,
+          ragCitations: seedRagCitations,
         });
         return;
       }
@@ -905,6 +1018,8 @@ export function AiCopilotPanel({
         const nextStages = parsedOutline
           ? Array.from(new Set([...(sameSaved?.completedStages ?? []), "director"]))
           : (sameSaved?.completedStages ?? []);
+        const nextHitRelations = sameSaved?.hitRelationIds ?? [];
+        const nextRagCitations = normalizeRagCitations(sameSaved?.ragCitations);
 
         bindOutput(pausedRun, sameSaved?.selectionTask);
         setMode(nextMode);
@@ -921,6 +1036,9 @@ export function AiCopilotPanel({
         setActiveAgent(pausedRun.currentNode?.toLowerCase() ?? sameSaved?.activeAgent ?? "director");
         setCompletedStages(nextStages);
         setCriticInfo(sameSaved?.criticInfo ?? null);
+        setHitRelationIds(nextHitRelations);
+        setRagCitations(nextRagCitations);
+        setCitationsOpen(false);
         setOutlineApproval(parsedOutline);
         setEditedOutline(parsedOutline?.outlineText ?? "");
         setShowThought(false);
@@ -949,6 +1067,8 @@ export function AiCopilotPanel({
           completedStages: nextStages,
           criticInfo: sameSaved?.criticInfo ?? null,
           outlineApproval: parsedOutline,
+          hitRelationIds: nextHitRelations,
+          ragCitations: nextRagCitations,
         });
         return;
       }
@@ -974,6 +1094,9 @@ export function AiCopilotPanel({
         setControlsExpanded(false);
         setShowThought(false);
         setCriticInfo(saved.criticInfo ?? null);
+        setHitRelationIds(saved.hitRelationIds ?? []);
+        setRagCitations(normalizeRagCitations(saved.ragCitations));
+        setCitationsOpen(false);
         setOutlineApproval(null);
 
         if (matchedRun.status === "COMPLETED") {
@@ -1057,6 +1180,8 @@ export function AiCopilotPanel({
     setRevisedInstruction("");
     setCriticInfo(null);
     setHitRelationIds([]);
+    setRagCitations([]);
+    setCitationsOpen(false);
     setOutlineApproval(null);
     setEditedOutline("");
     setApprovalFeedback("");
@@ -1190,6 +1315,8 @@ export function AiCopilotPanel({
         completedStages,
         criticInfo,
         outlineApproval: null,
+        hitRelationIds,
+        ragCitations,
       });
       attachStream(runId, cursor, {
         selectionTask: runSelection,
@@ -1205,6 +1332,8 @@ export function AiCopilotPanel({
         activeAgent,
         completedStages,
         criticInfo,
+        hitRelationIds,
+        ragCitations,
       });
     } catch (err) {
       updateConnState("error");
@@ -1256,6 +1385,8 @@ export function AiCopilotPanel({
         completedStages,
         criticInfo,
         outlineApproval: null,
+        hitRelationIds,
+        ragCitations,
       });
       attachStream(runId, cursor, {
         selectionTask: runSelection,
@@ -1271,6 +1402,8 @@ export function AiCopilotPanel({
         completedStages,
         criticInfo,
         outlineApproval: null,
+        hitRelationIds,
+        ragCitations,
       });
     } catch (err) {
       updateConnState("error");
@@ -1317,6 +1450,8 @@ export function AiCopilotPanel({
     setCompletedStages([]);
     setCriticInfo(null);
     setHitRelationIds([]);
+    setRagCitations([]);
+    setCitationsOpen(false);
     setOutlineApproval(null);
     setDiffReviewOpen(false);
     updateConnState("idle");
@@ -1984,6 +2119,24 @@ export function AiCopilotPanel({
               </div>
             )}
 
+            {ragCitations.length > 0 && (
+              <div className="flex items-center justify-between gap-2 rounded-lg border border-border/85 bg-surface-subtle/80 px-2.5 py-1 text-[11px] text-foreground">
+                <span className="flex min-w-0 items-center gap-1.5 font-medium">
+                  <BookOpen className="size-3.5 shrink-0 text-primary" />
+                  <span className="truncate">
+                    已参考 {ragCitations.length} 段设定/前文
+                  </span>
+                </span>
+                <button
+                  type="button"
+                  onClick={() => setCitationsOpen(true)}
+                  className="shrink-0 text-[10.5px] font-semibold text-primary transition-colors hover:underline"
+                >
+                  查看引文 →
+                </button>
+              </div>
+            )}
+
             {!generatedText && liveOutlineText && (
               <div className="rounded-xl border border-border bg-card p-3.5 shadow-2xs">
                 <div className="mb-2 flex items-center justify-between gap-2">
@@ -2202,6 +2355,76 @@ export function AiCopilotPanel({
           )}
         </div>
       )}
+
+      <Dialog open={citationsOpen} onOpenChange={setCitationsOpen}>
+        <DialogContent className="max-w-xl p-0">
+          <div className="flex items-start justify-between gap-3 border-b border-border px-5 py-4">
+            <DialogHeader className="min-w-0">
+              <DialogTitle className="flex items-center gap-2 text-sm font-semibold text-foreground">
+                <BookOpen className="size-4 shrink-0 text-primary" />
+                本次创作参考来源（{ragCitations.length}）
+              </DialogTitle>
+              <DialogDescription className="text-xs text-muted-foreground">
+                按冲突优先级注入：本书 &gt; 作者私库 &gt; 定向资料 &gt; 公共参考
+              </DialogDescription>
+            </DialogHeader>
+            <DialogClose
+              aria-label="关闭参考来源"
+              className="rounded-md p-1 text-muted-foreground transition-colors hover:bg-muted hover:text-foreground"
+            >
+              <X className="size-4" />
+            </DialogClose>
+          </div>
+          <div className="max-h-[65dvh] space-y-2.5 overflow-y-auto p-4 [scrollbar-gutter:stable]">
+            {ragCitations.map((item, idx) => {
+              const scopeMeta = RAG_SCOPE_META[item.scope] ?? RAG_SCOPE_META.BOOK;
+              const docTypeLabel = RAG_DOC_TYPE_LABEL[item.docType] ?? item.docType;
+              const showScene =
+                Boolean(item.sceneTitle) && item.sceneTitle !== item.documentTitle;
+              return (
+                <article
+                  key={`${item.parentChunkId || item.documentId || idx}-${idx}`}
+                  className="space-y-2 rounded-xl border border-border bg-card p-3.5"
+                >
+                  <div className="flex flex-wrap items-center justify-between gap-2">
+                    <div className="flex min-w-0 flex-wrap items-center gap-1.5">
+                      <span
+                        className={`inline-flex shrink-0 items-center rounded-full border px-2 py-0.5 text-[10px] font-medium ${scopeMeta.className}`}
+                      >
+                        {scopeMeta.label}
+                      </span>
+                      <span className="inline-flex shrink-0 items-center rounded-full border border-border bg-surface-subtle px-2 py-0.5 text-[10px] text-muted-foreground">
+                        {docTypeLabel}
+                      </span>
+                      <span className="truncate text-xs font-semibold text-foreground">
+                        {item.documentTitle}
+                      </span>
+                      {item.chapterNo > 0 && (
+                        <span className="shrink-0 font-mono text-[10.5px] text-muted-foreground">
+                          第 {item.chapterNo} 章
+                        </span>
+                      )}
+                      {showScene && (
+                        <span className="truncate text-[11px] text-muted-foreground">
+                          · {item.sceneTitle}
+                        </span>
+                      )}
+                    </div>
+                    {item.score > 0 && (
+                      <span className="shrink-0 font-mono text-[10.5px] text-muted-foreground">
+                        相关度 {Math.round(Math.min(1, item.score) * 100)}%
+                      </span>
+                    )}
+                  </div>
+                  <p className="whitespace-pre-wrap rounded-lg border border-border/70 bg-surface-subtle/70 px-3 py-2 text-xs leading-6 text-foreground/90">
+                    {item.excerpt || item.matchedSnippet}
+                  </p>
+                </article>
+              );
+            })}
+          </div>
+        </DialogContent>
+      </Dialog>
     </div>
   );
 }

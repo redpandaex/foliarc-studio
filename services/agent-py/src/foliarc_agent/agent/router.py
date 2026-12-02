@@ -385,7 +385,7 @@ class FallbackStreamClient:
 
         last_err: LlmUpstreamError | None = None
         for idx, alias in enumerate(chain):
-            yielded_any = False
+            delivered_output = False
             try:
                 extra_kwargs: dict[str, Any] = {}
                 if response_format is not None and self._supports_response_format:
@@ -398,13 +398,14 @@ class FallbackStreamClient:
                     max_tokens=max_tokens,
                     **extra_kwargs,
                 ):
-                    yielded_any = True
+                    if chunk.content_delta or chunk.tool_call_deltas:
+                        delivered_output = True
                     yield chunk
                 return
             except LlmUpstreamError as exc:
                 last_err = exc
                 has_next = idx + 1 < len(chain)
-                if exc.retryable and has_next and not yielded_any:
+                if exc.retryable and has_next and not delivered_output:
                     next_alias = chain[idx + 1]
                     if on_fallback is not None:
                         await on_fallback(alias, next_alias, f"{exc.code}: {exc}")

@@ -180,6 +180,7 @@ async def health() -> dict[str, Any]:
         "python": platform.python_version(),
         "llm_configured": settings.llm_configured,
         "embedding_mode": app.state.embedder.mode if hasattr(app.state, "embedder") else "local_fallback",
+        "embedding_model": settings.llm_model_embed,
         "rerank_mode": app.state.reranker.mode if hasattr(app.state, "reranker") else "local_fallback",
         "sandbox_provider": app.state.sandbox.provider_name if hasattr(app.state, "sandbox") else "stub",
     }
@@ -226,6 +227,8 @@ async def meta() -> dict[str, Any]:
             "milvus_collection": settings.milvus_collection,
             "milvus_summary_collection": settings.milvus_summary_collection,
             "embedding_mode": app.state.embedder.mode,
+            "embedding_model": settings.llm_model_embed,
+            "embedding_send_dimensions": settings.embedding_send_dimensions,
             "rerank_mode": app.state.reranker.mode,
             "embedding_dim": settings.embedding_dim,
             "rabbitmq_worker_connected": app.state.rag_worker.connected,

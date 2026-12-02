@@ -76,6 +76,7 @@ class Settings(BaseSettings):
     embedding_base_url: str = ""
     embedding_api_key: str = ""
     embedding_dim: int = 1024
+    embedding_send_dimensions: str = "auto"  # "auto" | "true" | "false"
     rerank_base_url: str = ""
     rerank_api_key: str = ""
 
